@@ -153,6 +153,11 @@ bool gi_segment_visible(vec3 wFrom, vec3 wTo) {
     for (int i = 1; i <= 16; i++) {
         if (float(i) > steps) break;
         float f = float(i) / (steps + 1.0);
+        // Ignore the first 30% of the segment: it lies inside the surface's own
+        // neighbourhood (for characters, inside their own depth cells), where
+        // Hi-Z hits are self-occlusion, not thin walls. A real wall between
+        // surface and probe centre still blocks the remaining samples.
+        if (f < 0.30) continue;
         vec2 P = P0 + dP * f;
         vec3 vseg = mix(vf, vt, f);
         float zseg = -vseg.z;
