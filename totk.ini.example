@@ -656,6 +656,32 @@
 # Default: every cheat off.
 # cheat_0123abcd = 1
 
+[overhaul]
+# Graphics overhaul (TotK-Overhaul): compute passes inserted after the game's lighting composite
+# (XeGTAO + SSIL bounce, world-space GI cache, stochastic SSR, water SSR, volumetric fog, wet/skin
+# polish, VFX lighting, bokeh DoF). Toggle live with INSERT or the F1 > Overhaul tab; a disabled
+# effect costs 0.00 ms. Keys are also TOTK_OVERHAUL_* environment variables. Defaults shown.
+# Master on/off (0|1). Live.
+# overhaul = 1
+# Preset: 0 Performance, 1 Balanced, 2 Ultra (default), 3 Max, 4 Cinematic. Live.
+# overhaul_preset = 2
+# Effect strengths (%). Live. Per-effect on/off is packed into overhaul_flags
+# (bit0 AO, bit1 SSIL, bit2 GI, bit3 SSR, bit4 Water, bit5 VFX, bit6 Wet, bit7 Skin, bit8 Fog, bit9 DoF;
+# 511 = all on except DoF).
+# overhaul_ao = 75
+# overhaul_ao_radius = 110
+# overhaul_ssil = 85
+# overhaul_gi = 85
+# overhaul_ssr = 80
+# overhaul_water = 85
+# overhaul_wet = 35
+# overhaul_skin = 40
+# overhaul_fog = 45
+# overhaul_dof = 45
+# overhaul_flags = 511
+# Texture mip LOD bias in hundredths (-100..0, default -50 = -0.50). Read at start.
+# overhaul_lod_bias = -50
+
 [diagnostics]
 # The console window with the log, as before the loading window. 0: a game run shows the loading window (a panel with
 # the start-up stage, its progress and the time left; Details shows the log) and closes the console Windows opened for

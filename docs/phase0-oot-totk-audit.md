@@ -1,6 +1,6 @@
 # Phase 0 Audit: Switch 2 OoT Remake (Longshot v3.2.0) vs. TotK (1.4.3)
 
-Generated read-only by `tools/oot_audit.py`.
+Generated read-only by `archive/tools-phase0-2/oot_audit.py`.
 
 - **TotK RomFS entries:** 304,243
 - **Loaded Zstd dictionaries:** 7

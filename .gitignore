@@ -78,3 +78,8 @@ desktop.ini
 # Overhaul run staging (tools/setup_run_dir.py): isolated saves, shader-cache copy,
 # generated Nintendo-derived mods and logs. Never commit game-derived or personal data.
 /run/
+
+# Overhaul: generated SPIR-V headers (rebuilt by tools/build_overhaul_shaders.py)
+/runtime/overhaul_*_spv.h
+# Overhaul: flight-recorder captures (tools/flight_view.py / TOTK_FLIGHT)
+/flight/

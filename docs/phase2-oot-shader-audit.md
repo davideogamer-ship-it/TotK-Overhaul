@@ -1,6 +1,6 @@
 # Phase 2 Audit: Switch 2 OoT `AglShader.sharcb` & Layer C (`Foliage` / `Effect`)
 
-Generated read-only by `tools/audit_oot_shaders.py`.
+Generated read-only by `archive/tools-phase0-2/audit_oot_shaders.py`.
 
 ## 1. `AglShader.sharcb` Version & Size Jump
 - **TotK (`Nin_NX_NVN`):** `BAHS` v9 — `AglShader.sharcb` (`692,224` B) + `AglLightShader.sharcb` (`1,028,096` B)
