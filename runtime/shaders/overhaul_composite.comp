@@ -19,6 +19,7 @@ OVERHAUL_GICAM_PREFIX(9)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+#include "overhaul_depth.glsl"
 layout(binding = 10) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
 layout(binding = 11) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
 layout(binding = 12, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
@@ -33,10 +34,6 @@ layout(push_constant) uniform Params {
 vec3 view_pos(vec2 uv, float z) {
     vec2 ndc = uv * 2.0 - 1.0;
     return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
-}
-
-float lin_to_z(float d) {
-    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
 }
 
 vec3 pos_at(ivec2 q) {
@@ -90,6 +87,29 @@ float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float 
         r = mix(r, max(r * 0.48, 0.12), wet_amt);
     }
     return r;
+}
+
+vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
+            }
+        }
+    }
+    return vec4(0.0);
 }
 
 float lagarde_spec_occ(float ndotv, float ao, float roughness) {
@@ -404,6 +424,19 @@ void main() {
                 vec3 sun_tint = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.rgb : vec3(1.12, 1.0, 0.72);
                 vec3 foliage_sss = surf_albedo * sun_tint * (back_lit * 0.42 + rim_trans * 0.12);
                 col += min(foliage_sss, vec3(0.35)) * (1.0 - 0.75 * emissive_protect);
+                // Phase 15 (6b): back-side GI cache term. Offset 1.5 cells along -N
+                // (past the leaf's own cell) and read the bucket facing the leaf:
+                // ambient arriving on the back side, tinted by thickness (g1 alpha).
+                if (gi_ubo.meta.y != 0u) {
+                    uint lod = gi_lod_for_dist(z);
+                    float cs = gi_cell_size(lod);
+                    vec4 back = gi_lookup(wPos - nW * (cs * 1.5), nW, lod, gi_ubo.meta.x);
+                    if (back.a > 0.001) {
+                        float thick = clamp((g1_alpha - 0.50) * 2.0, 0.0, 1.0);
+                        vec3 trans = surf_albedo * back.rgb * (0.18 + 0.30 * thick) * back.a;
+                        col += min(trans, vec3(0.22)) * (1.0 - 0.75 * emissive_protect);
+                    }
+                }
             }
 
             if (gi_ubo.p5_cfg.x > 0.001 && roughness < 0.88) {
