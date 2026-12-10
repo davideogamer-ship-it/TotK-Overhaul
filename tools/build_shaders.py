@@ -3,7 +3,8 @@
 Each runtime/shaders/<name>.comp (or .vert, .frag: one name per shader) becomes runtime/<name>_spv.h, which declares `static const uint32_t <name>_spv[]`
 and records the SHA-256 of the source it came from. The headers are committed, so building totk.exe needs no shader
 compiler; tools/build_game.py refuses to build when a header no longer matches its source. Run this after editing a
-shader. Needs glslc and spirv-val from MSYS2 UCRT64 (package mingw-w64-ucrt-x86_64-shaderc, spirv-tools).
+shader. Needs glslc and spirv-val from MSYS2 UCRT64 (package mingw-w64-ucrt-x86_64-shaderc, spirv-tools),
+PATH, or the repo-local toolchain/ fallback (see toolchain/README.md).
 
     python tools/build_shaders.py [--check]
 """
@@ -11,6 +12,7 @@ shader. Needs glslc and spirv-val from MSYS2 UCRT64 (package mingw-w64-ucrt-x86_
 import argparse
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,22 @@ BIN = Path(r'C:\msys64\ucrt64\bin')   # Windows; elsewhere glslc and spirv-val c
 WIN = os.name == 'nt'
 TARGET = 'vulkan1.1'
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
+
+
+def _toolchain_bin() -> Path:
+    """Repo-local toolchain fallback (gitignored); used only if MSYS2/PATH miss."""
+    return ROOT / 'toolchain' / 'glslang' / 'bin'
+
+
+def _spirv_val() -> str:
+    msys = BIN / 'spirv-val.exe'
+    if WIN and msys.is_file():
+        return str(msys)
+    p = shutil.which('spirv-val')
+    if p:
+        return p
+    tc = ROOT / 'toolchain' / 'spirv-tools' / 'bin' / 'spirv-val.exe'
+    return str(tc) if tc.is_file() else 'spirv-val'
 
 
 def source_hash(src):
@@ -61,9 +79,21 @@ def stale(runtime):
 def compile_one(src):
     with tempfile.TemporaryDirectory() as tmp:
         spv = Path(tmp) / 'out.spv'
-        subprocess.run([str(BIN / 'glslc.exe') if WIN else 'glslc', '-O', f'--target-env={TARGET}', f'-fshader-stage={STAGES[src.suffix]}',
-                        '-o', str(spv), str(src)], check=True)
-        subprocess.run([str(BIN / 'spirv-val.exe') if WIN else 'spirv-val', f'--target-env', TARGET, str(spv)], check=True)
+        glslc = BIN / 'glslc.exe'
+        if WIN and glslc.is_file():
+            compiler = str(glslc)
+        elif shutil.which('glslc'):
+            compiler = 'glslc'
+        else:
+            tc_glslang = _toolchain_bin() / 'glslang.exe'
+            compiler = str(tc_glslang) if tc_glslang.is_file() else 'glslang'
+        if 'glslc' in Path(compiler).name.lower():
+            subprocess.run([compiler, '-O', f'--target-env={TARGET}', f'-fshader-stage={STAGES[src.suffix]}',
+                            '-o', str(spv), str(src)], check=True)
+        else:
+            subprocess.run([compiler, '-V', '--target-env', TARGET,
+                            '-o', str(spv), str(src)], check=True)
+        subprocess.run([_spirv_val(), '--target-env', TARGET, str(spv)], check=True)
         data = spv.read_bytes()
     words = [int.from_bytes(data[i:i + 4], 'little') for i in range(0, len(data), 4)]
     header_path(src).write_text(header_of(src, words), encoding='utf-8', newline='\n')

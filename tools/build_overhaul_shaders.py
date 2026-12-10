@@ -3,7 +3,8 @@
 
 Generated headers are gitignored; run this after editing an overhaul shader.
 Compiler resolution: $GLSLANG / $GLSLC, then glslc/glslangValidator/glslang on
-PATH, then a repo-local tools/glslang/bin/glslang.exe if present.
+PATH, then a repo-local tools/glslang/bin/glslang.exe if present, then
+toolchain/glslang/bin/ (gitignored, see toolchain/README.md).
 """
 
 from __future__ import annotations
@@ -33,6 +34,9 @@ def find_compiler() -> tuple[str, str]:
     local = REPO_ROOT / "tools" / "glslang" / "bin" / "glslang.exe"
     if local.is_file():
         return "glslang", str(local)
+    tc = REPO_ROOT / "toolchain" / "glslang" / "bin" / "glslang.exe"
+    if tc.is_file():
+        return "glslang", str(tc)
     sys.exit("No glslang/glslc found: set GLSLANG/GLSLC, install shaderc, or drop glslang.exe in tools/glslang/bin/.")
 
 

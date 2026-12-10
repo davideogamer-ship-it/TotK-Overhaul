@@ -3,6 +3,7 @@
 
 # Downloaded toolchain binaries and Python environments
 /toolchain/
+!/toolchain/README.md
 /.venv/
 /.venv-py314/
 __pycache__/
