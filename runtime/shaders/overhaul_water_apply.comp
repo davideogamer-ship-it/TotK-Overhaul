@@ -126,7 +126,7 @@ void main() {
     // (never reset DLAA history across the whole lake on camera movement; water_resolve handles temporal stability)
     if (pc.pad1.x > 0.5) {
         float refl_reactive = 0.0;
-        if (blend_w > 0.03) {
+        {
             float meta_x = texelFetch(water_meta_in, px, 0).x;
             bool hit_is_char = (meta_x < -0.01);
             if (!hit_is_char && abs(meta_x) < 0.05) {
@@ -139,9 +139,12 @@ void main() {
                     }
                 }
             }
-            if (hit_is_char) refl_reactive = 0.85;
+            // No blend_w gate: reflection edges have tiny blend_w but are exactly
+            // where DLAA (camera-only MVs on water) ghosts a moving reflection.
+            // Masking them costs only AA on 1-2 px reflection fringes.
+            if (hit_is_char) refl_reactive = 0.9;
         }
-        float reactive = max(refl_reactive * smoothstep(0.03, 0.18, blend_w), foam_mask * 0.90);
+        float reactive = max(refl_reactive, foam_mask * 0.90);
         if (reactive > 0.05) {
             float prev_m = imageLoad(dlss_mask, px).r;
             if (reactive > prev_m) imageStore(dlss_mask, px, vec4(reactive, 0.0, 0.0, 0.0));
