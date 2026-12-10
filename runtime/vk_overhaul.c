@@ -399,6 +399,10 @@ void vk_overhaul_clear_gi_cache(void) {
     O.gi_clear_req = 1;
 }
 
+void vk_overhaul_run_test(void) {
+    vk_dump_arm_next(3);   // 3 presents of margin: the click lands between frames
+}
+
 void vk_overhaul_get_stats(VkOverhaulStats *out) {
     out->hook_active = O.stats.hook_active;
     out->gi_active = O.stats.gi_active;

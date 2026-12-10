@@ -159,6 +159,12 @@ extern "C" void tab_overhaul(float scale) {
         if (ImGui::Button("Clear GI Cache")) {
             vk_overhaul_clear_gi_cache();
         }
+        ImGui::Spacing();
+        if (ImGui::Button("Run Test (Dump Frame)")) {
+            vk_overhaul_run_test();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Dumps this frame's passes and targets to dump/ as PNGs; check totk.log");
     }
 
     if (changed) {

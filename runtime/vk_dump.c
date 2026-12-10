@@ -862,6 +862,44 @@ out:
 
 static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 
+// Opens passes.txt/images.txt fresh in dir; returns nonzero on failure.
+static int open_logs(void) {
+    if (passes_f) fclose(passes_f), passes_f = NULL;
+    if (images_f) fclose(images_f), images_f = NULL;
+    make_dirs(dir);
+    char path[600];
+    snprintf(path, sizeof path, "%s/passes.txt", dir);
+    passes_f = fopen(path, "w");
+    snprintf(path, sizeof path, "%s/images.txt", dir);
+    images_f = fopen(path, "w");
+    return !passes_f || !images_f;
+}
+
+// Runtime arm for the F1 Overhaul tab's test button: dumps the frame `ahead` presents from now
+// (TOTK_DUMP_DIR, default "dump"), reusing the TOTK_DUMP machinery. Re-pressable: each call
+// restarts the logs; the dump disarms itself when its frame is presented.
+void vk_dump_arm_next(int ahead) {
+    if (ahead < 1) ahead = 1;
+    plat_mutex_lock(&rec_lock);
+    const char *d = cfg_get("TOTK_DUMP_DIR");
+    snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
+    log_from = 0;
+    seq = 0;
+    finished = 0;
+    copied = 0;
+    last_targets = 0;
+    png_bytes = 0;
+    dump_frame = frame_now() + (uint64_t)ahead;
+    int bad = open_logs();
+    plat_mutex_unlock(&rec_lock);
+    if (bad) {
+        rt_log("vk_dump: TEST cannot write to %s", dir);
+        return;
+    }
+    vk_dump_armed = 1;
+    rt_log("vk_dump: TEST armed: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+}
+
 void vk_dump_init(void) {
     const char *e = cfg_get("TOTK_DUMP");
     if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
@@ -882,13 +920,8 @@ void vk_dump_init(void) {
     }
     const char *d = cfg_get("TOTK_DUMP_DIR");
     snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
-    make_dirs(dir);
     char path[600];
-    snprintf(path, sizeof path, "%s/passes.txt", dir);
-    passes_f = fopen(path, "w");
-    snprintf(path, sizeof path, "%s/images.txt", dir);
-    images_f = fopen(path, "w");
-    if (!passes_f || !images_f) rt_fatal("vk_dump: cannot write to %s", dir);
+    if (open_logs()) rt_fatal("vk_dump: cannot write to %s", dir);
     const char *bf = cfg_get("TOTK_DUMP_BUF");
     if (bf && *bf) {
         char *q;
@@ -919,6 +952,7 @@ void vk_dump_present(uint64_t frame) {
     plat_mutex_unlock(&img_lock);
     fclose(passes_f);
     passes_f = NULL;
+    vk_dump_armed = 0;   // dump finished: chunked replay resumes; the test button can re-arm
     rt_log("vk_dump: frame %llu: %d passes and dispatches, about %llu MB of PNGs in %s", (unsigned long long)frame, seq,
            (unsigned long long)(png_bytes >> 20), dir);
 }
