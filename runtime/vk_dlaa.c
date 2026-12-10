@@ -1565,7 +1565,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     int cut = rows && vk_fg_camera(rows, nvn_depth_minus_w(), D.cam_dr, &cam);
     if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
     if (cut && D.fsr) D.reset = 1, D.why[1]++;
-    vk_overhaul_water_exec(ex, t, z, zv, masked ? e->mask_view : VK_NULL_HANDLE, D.cam_addr, jx, jy);
+    // Always offer the mask image: when mv_pass failed this frame (snapshot
+    // miss under sync-ahead), water reactive writes are the only mask NGX
+    // gets - gating on `masked` left those frames with no mask at all and
+    // DLAA ghosted reflections/sword for a frame or more.
+    masked |= vk_overhaul_water_exec(ex, t, z, zv, e->mask_view, D.cam_addr, jx, jy);
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only

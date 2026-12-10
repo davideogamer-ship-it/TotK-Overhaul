@@ -1245,7 +1245,7 @@ int vk_overhaul_want_vfx_gi(void) {
     return O.ok && O.frame_ready && O.cfg.enabled && O.cfg.vfx_on && O.cfg.debug_view == 0;
 }
 
-void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy) {
+int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy) {
     load_cfg_once();
     VkOverhaulCfg cfg;
     vk_overhaul_get_cfg(&cfg);
@@ -1254,27 +1254,27 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     if (!O.ok || !O.frame_ready || !cfg.enabled || (eff_water <= 0 && eff_dof <= 0 && cfg.debug_view != 15)) {
         O.stats.water_ms = O.stats.dof_ms = 0.0f;
         O.q2_w_primed = 0;
-        return;
+        return 0;
     }
-    if (cfg.debug_view != 0 && cfg.debug_view != 15) return;
-    if (!color || !color->img || !depth || !depth->img || !depth_v) return;
-    if (color->width != O.frame_w || color->height != O.frame_h) return;
-    if (!(color->img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return;
+    if (cfg.debug_view != 0 && cfg.debug_view != 15) return 0;
+    if (!color || !color->img || !depth || !depth->img || !depth_v) return 0;
+    if (color->width != O.frame_w || color->height != O.frame_h) return 0;
+    if (!(color->img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
 
     VkImageView scene_v = vk_exec_target_view(color->img, color->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
     VkImageView lin_v = O.frame_depth_img ? vk_exec_target_view(O.frame_depth_img, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
-    if (!scene_v || !lin_v) return;
+    if (!scene_v || !lin_v) return 0;
     VkImageView g0_v = O.frame_gbuf0_img ? vk_exec_target_view(O.frame_gbuf0_img, O.frame_gbuf0_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
     VkImageView g3_v = O.frame_gbuf3_img ? vk_exec_target_view(O.frame_gbuf3_img, O.frame_gbuf3_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
 
     uint32_t w = color->width, h = color->height;
     VkCtx *c = vk_ctx();
-    if (!ensure_target(c, &O.water_t, w, h, "WaterSSR")) return;
-    if (!ensure_target_fmt(c, &O.water_meta_t, w, h, VK_FORMAT_R16_SFLOAT, "WaterMeta")) return;
-    if (!ensure_target(c, &O.water_hist_t[0], w, h, "WaterHist0")) return;
-    if (!ensure_target(c, &O.water_hist_t[1], w, h, "WaterHist1")) return;
-    if (!ensure_target_fmt(c, &O.dummy_r8, 1, 1, VK_FORMAT_R8_UNORM, "DummyR8")) return;
-    if (!ensure_hiz(c, &O.hiz, w, h)) return;
+    if (!ensure_target(c, &O.water_t, w, h, "WaterSSR")) return 0;
+    if (!ensure_target_fmt(c, &O.water_meta_t, w, h, VK_FORMAT_R16_SFLOAT, "WaterMeta")) return 0;
+    if (!ensure_target(c, &O.water_hist_t[0], w, h, "WaterHist0")) return 0;
+    if (!ensure_target(c, &O.water_hist_t[1], w, h, "WaterHist1")) return 0;
+    if (!ensure_target_fmt(c, &O.dummy_r8, 1, 1, VK_FORMAT_R8_UNORM, "DummyR8")) return 0;
+    if (!ensure_hiz(c, &O.hiz, w, h)) return 0;
 
     // Allocate a dedicated UBO slot refreshed from the exact submit-time scene camera snapshot (D.cam_addr)
     uint32_t w_ubo_slot = (O.ubo_slot++) & (OVH_UBO_SLOTS - 1u);
@@ -1519,6 +1519,7 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     }
     ex->recorded += 10;
     vk_exec_draw_new_cb(ex);
+    return (eff_water > 0 && dlss_mask_v != VK_NULL_HANDLE) ? 1 : 0;
 }
 
 void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v) {
