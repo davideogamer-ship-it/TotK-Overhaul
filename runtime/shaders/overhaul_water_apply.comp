@@ -75,14 +75,14 @@ void main() {
     }
 
     vec4 wr = texelFetch(water_ssr_in, px, 0);
-    float w_conf = clamp(wr.a, 0.0, 1.0);
+    float w_conf = clamp(abs(wr.a), 0.0, 1.0);  // resolve encodes char hits as negative alpha
     if (w_conf < 0.05) {
         const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         vec3 acc_rgb = vec3(0.0);
         float wsum = 0.0;
         for (int i = 0; i < 4; i++) {
             vec4 nwr = texelFetch(water_ssr_in, clamp(px + offs[i], ivec2(0), full_max), 0);
-            float na = clamp(nwr.a, 0.0, 1.0);
+            float na = clamp(abs(nwr.a), 0.0, 1.0);
             if (na > 0.05) {
                 acc_rgb += nwr.rgb * na;
                 wsum += na;
