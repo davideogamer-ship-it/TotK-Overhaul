@@ -345,12 +345,17 @@ void main() {
         float edge_fade_e = edge_ex * edge_ey;
         if (edge_fade_e > 0.01) {
             float sz_end = linearize_d32(textureLod(d32_depth, uv_end, 0.0).x);
-            if (sz_end >= gi_ubo.proj_info.z * 0.94) {
+            float sz_frac = sz_end / max(gi_ubo.proj_info.z, 1e-3);
+            if (sz_frac >= 0.94) {
                 vec3 sky_c = max(textureLod(scene_in, uv_end, 0.0).rgb, vec3(0.0));
                 float l = dot(sky_c, vec3(0.2126, 0.7152, 0.0722));
                 if (l > 4.5) sky_c *= (4.5 / l);
                 refl = sky_c;
-                conf = 0.85 * edge_fade_e;
+                // Soft boundary: wave-animated endpoint depth toggles the hard
+                // 0.94 threshold frame-to-frame at grazing angles (white flicker
+                // at distance). Fade conf in over [0.94, 0.99] instead; stable
+                // sky rays (sz ~ far) keep conf = 0.85 * edge_fade unchanged.
+                conf = 0.85 * edge_fade_e * smoothstep(0.94, 0.99, sz_frac);
             }
         }
     }
@@ -358,11 +363,14 @@ void main() {
     // Tier 2: Enclosed cave/interior GI ceiling fallback only
     if (conf < 0.25 && gi_ubo.meta.y != 0u) {
         float sky_thresh = gi_ubo.proj_info.z * 0.90;
-        bool is_enclosed =
-            (linearize_d32(textureLod(d32_depth, vec2(0.15, 0.02), 0.0).x) < sky_thresh) &&
-            (linearize_d32(textureLod(d32_depth, vec2(0.38, 0.02), 0.0).x) < sky_thresh) &&
-            (linearize_d32(textureLod(d32_depth, vec2(0.62, 0.02), 0.0).x) < sky_thresh) &&
-            (linearize_d32(textureLod(d32_depth, vec2(0.85, 0.02), 0.0).x) < sky_thresh);
+        float enc_max = max(max(linearize_d32(textureLod(d32_depth, vec2(0.15, 0.02), 0.0).x),
+                                linearize_d32(textureLod(d32_depth, vec2(0.38, 0.02), 0.0).x)),
+                            max(linearize_d32(textureLod(d32_depth, vec2(0.62, 0.02), 0.0).x),
+                                linearize_d32(textureLod(d32_depth, vec2(0.85, 0.02), 0.0).x)));
+        bool is_enclosed = (enc_max < sky_thresh);
+        // Soft factor: taps near the threshold fade the fallback instead of
+        // toggling it (same flicker class as the sky-fallback boundary).
+        float enc_soft = 1.0 - smoothstep(0.82, 0.90, enc_max / max(gi_ubo.proj_info.z, 1e-3));
         if (is_enclosed) {
             vec3 hRightRaw = vec3(gi_ubo.cam_right.x, 0.0, gi_ubo.cam_right.z);
             float hrLen = length(hRightRaw);
@@ -379,7 +387,7 @@ void main() {
             float fb_a = clamp(w_tot * (1.0 / 3.0), 0.0, 1.0);
             if (fb_a > 0.01) {
                 refl = mix(fb_c, refl, conf);
-                conf = max(conf, fb_a * 0.42);
+                conf = max(conf, fb_a * 0.42 * enc_soft);
             }
         }
     }
