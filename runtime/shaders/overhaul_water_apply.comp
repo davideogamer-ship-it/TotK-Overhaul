@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 // Clean-room MIT Full-Resolution Pre-DLAA Water SSR Fresnel Composite (overhaul_water_apply.comp)
 // Phase 9: Reads temporally-resolved water reflections (pure linear float conf), jitter-exact Schlick Fresnel
 // (IOR 1.333 -> F0 0.0204), 8..45 mm shoreline meniscus feathering, and surgical DLAA reactive mask.
@@ -10,18 +12,7 @@ layout(binding = 2) uniform sampler2D gbuf3;
 layout(binding = 3) uniform sampler2D gbuf0;
 layout(binding = 4) uniform sampler2D water_ssr_in;
 layout(binding = 5, r11f_g11f_b10f) uniform image2D scene;
-layout(binding = 6, std140) uniform GiCam {
-    vec4 cam_right;
-    vec4 cam_up;
-    vec4 cam_back;
-    vec4 cam_pos;
-    vec4 proj_info;
-    uvec4 meta;
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;   // x = water_strength, y = debug_view
+OVERHAUL_GICAM_PREFIX(6)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;

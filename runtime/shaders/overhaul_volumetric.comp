@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 // Clean-room MIT Quarter-Resolution Volumetric Fog, Dual-Lobe Sun-Shafts & Spherical Point-Light Volumetrics
 // Phase 10: 12-step raymarch with 6-tap unshadowed spherical point-light volume scattering from GI emissives
@@ -11,20 +13,9 @@ layout(binding = 2, rgba16f) uniform writeonly image2D vol_out;
 layout(binding = 3, std430) readonly buffer GiHashGrid {
     uvec4 cells[];
 } gi;
-layout(binding = 4, std140) uniform GiCam {
-    vec4 cam_right;
-    vec4 cam_up;
-    vec4 cam_back;
-    vec4 cam_pos;
-    vec4 proj_info;
-    uvec4 meta;
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
+OVERHAUL_GICAM_PREFIX(4)
     vec4 sun_dir;
-    vec4 env_tint;    // rgb = biome/time-of-day tint, a = biome_fog_scale
+    vec4 env_tint;
 } gi_ubo;
 
 layout(push_constant) uniform Params {
@@ -34,9 +25,6 @@ layout(push_constant) uniform Params {
     vec4 opt;    // x: frame_phase, yzw: reserved
 } pc;
 
-const uint GI_BUCKET_MASK = 524284u;
-const uint GI_TTL_FRAMES = 1200u;
-const uint GI_VFX_TTL_FRAMES = 12u;
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -50,29 +38,6 @@ vec3 view_pos(vec2 uv, float z) {
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
     return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5));
-}
-
-uint gi_pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float gi_cell_size(uint lod) { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
-
-uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
-    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
-                          (face * 2654435761u) ^ (lod * 2246822519u));
-    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
-    checksum = h2 | 1u;
-    return h1 & GI_BUCKET_MASK;
-}
-
-uint gi_face_bucket(vec3 nW) {
-    vec3 a = abs(nW);
-    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
-    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
-    return (nW.z >= 0.0) ? 4u : 5u;
 }
 
 f16vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {

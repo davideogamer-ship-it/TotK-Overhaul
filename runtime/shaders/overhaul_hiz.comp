@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 // Clean-room MIT 5-Mip Linear View-Z Min/Max Depth Pyramid Builder (overhaul_hiz.comp)
 // Mode 0: Linearizes 2x2 full-res D32F depth into Mip 0 (RG32F: .x = min view-Z, .y = max view-Z).
 // Mode 1: Downsamples Mip (m-1) -> Mip m via 2x2 (min, max).
@@ -6,18 +8,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D src_tex;
 layout(binding = 1, rg32f) uniform writeonly image2D dst_mip;
-layout(binding = 2, std140) uniform GiCam {
-    vec4 cam_right;
-    vec4 cam_up;
-    vec4 cam_back;
-    vec4 cam_pos;
-    vec4 proj_info;
-    uvec4 meta;
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
+OVERHAUL_GICAM_PREFIX(2)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 // Clean-room MIT World-Space Spatial Hash GI Radiance Cache Injection (524k cells = 8 MiB L2-resident)
 // Phase 5 upgrades: 3-tier distance-adaptive LOD voxel cascades (0.35m / 0.70m / 1.40m), dynamic character
 // exclusion via color[0].g, same-frame write deduplication, 1200-frame (~18-20s) TTL, and emissive-preserving EMA.
@@ -9,18 +11,7 @@ layout(binding = 1) uniform sampler2D lin_depth;  // R32F linear depth (view_dis
 layout(binding = 2, std430) buffer GiHashGrid {
     uvec4 cells[]; // .x = checksum|1, .y = packHalf2x16(rad.rg), .z = packHalf2x16(rad.b, conf), .w = lastFrame
 } gi;
-layout(binding = 3, std140) uniform GiCam {
-    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
-    vec4 cam_up;      // xyz = up,    w = gi_strength
-    vec4 cam_back;    // xyz = back,  w = 0.0
-    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
-    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
-    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags (bit0=g0, bit1=g3, bit2=probe, bit3=hist_ok)
-    vec4 prev_vp[4];
-    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
-    vec4 proj_z;      // c4 row 9
-    vec4 proj_w;      // c4 row 10
-    vec4 p5_extra;    // x = water_strength, y = debug_view, zw = 0
+OVERHAUL_GICAM_PREFIX(3)
 } gi_ubo;
 layout(binding = 4) uniform sampler2D gbuf3;      // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
 layout(binding = 5) uniform sampler2D gbuf0;      // color[0] RGBA8_UNORM (.g = object class ID)
@@ -32,33 +23,11 @@ layout(push_constant) uniform Params {
     vec4 pad3;
 } pc;
 
-const uint GI_BUCKET_MASK = 524284u; // 4-slot 64-byte L2 cache-line aligned (131,072 buckets x 4 slots = 8 MiB)
-const uint GI_TTL_FRAMES = 1200u;
-const uint GI_VFX_TTL_FRAMES = 12u;
+// GI_BUCKET_MASK / GI_TTL_FRAMES / GI_VFX_TTL_FRAMES come from overhaul_common.glsl (4-slot 64-byte L2-aligned buckets, 8 MiB).
 
-uint PcgHash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
 
-uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
-float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
 
-uint HashCell(ivec3 c, uint face, uint lod, out uint checksum) {
-    uint h1 = PcgHash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
-                      (face * 2654435761u) ^ (lod * 2246822519u));
-    uint h2 = PcgHash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
-    checksum = h2 | 1u;
-    return h1 & GI_BUCKET_MASK;
-}
 
-uint NormalFaceBucket(vec3 nW) {
-    vec3 a = abs(nW);
-    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
-    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
-    return (nW.z >= 0.0) ? 4u : 5u;
-}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 ndc = uv * 2.0 - 1.0;
@@ -136,9 +105,9 @@ void main() {
     uint lod = gi_lod_for_dist(z);
     float cellSize = gi_cell_size(lod);
     ivec3 cellCoord = ivec3(floor(wPos / cellSize));
-    uint face = NormalFaceBucket(nW);
+    uint face = gi_face_bucket(nW);
     uint checksum;
-    uint baseIdx = HashCell(cellCoord, face, lod, checksum);
+    uint baseIdx = gi_hash_cell(cellCoord, face, lod, checksum);
     uint stamp_opaque = frame * 2u;
     uint oldestSlot = 0u;
     uint oldestFrame = 0xFFFFFFFFu;

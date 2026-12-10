@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 // Clean-room MIT Half-Resolution Spatial-Temporal SSSR Denoiser
 // 3x3 depth-aware spatial pre-filter + Reinhard luminance-space variance clamping using prev_vp reprojection
 // and color[0].g character disocclusion rejection.
@@ -9,18 +11,7 @@ layout(binding = 1) uniform sampler2D ssr_hist_in;
 layout(binding = 2, rgba16f) uniform writeonly image2D ssr_hist_out;
 layout(binding = 3) uniform sampler2D lin_depth;
 layout(binding = 4) uniform sampler2D gbuf0;
-layout(binding = 5, std140) uniform GiCam {
-    vec4 cam_right;
-    vec4 cam_up;
-    vec4 cam_back;
-    vec4 cam_pos;
-    vec4 proj_info;
-    uvec4 meta;       // bit3 = hist_valid
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
+OVERHAUL_GICAM_PREFIX(5)
 } gi_ubo;
 
 layout(push_constant) uniform Params {

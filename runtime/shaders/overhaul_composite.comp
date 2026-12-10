@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 // Clean-room MIT 5-Tap Cross-Bilateral Upsample/Denoise + 4-Tap Tent Volumetric Composite + Linear HDR Apply
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -13,27 +15,13 @@ layout(binding = 7) uniform sampler2D gbuf3;                // color[3] RGBA8_UN
 layout(binding = 8, std430) readonly buffer GiHashGrid {
     uvec4 cells[];
 } gi;
-layout(binding = 9, std140) uniform GiCam {
-    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
-    vec4 cam_up;      // xyz = up,    w = gi_strength
-    vec4 cam_back;    // xyz = back,  w = 0.0
-    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
-    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
-    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags (bit0=g0, bit1=g3, bit2=probe_req, bit3=hist_ok)
-    vec4 prev_vp[4];
-    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
-    vec4 sun_dir;     // xyz = view-space sun dir, w = world sun elevation
-    vec4 env_tint;    // rgb = biome/time-of-day tint, a = biome_fog_scale
+OVERHAUL_GICAM_PREFIX(9)
+    vec4 sun_dir;
+    vec4 env_tint;
 } gi_ubo;
-layout(binding = 10, std430) writeonly buffer GbufProbe {
-    vec4 samples[80];
-} probe;
-layout(binding = 11) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
-layout(binding = 12) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
-layout(binding = 13, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
+layout(binding = 10) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
+layout(binding = 11) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
+layout(binding = 12, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
 
 layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_strength (0..1)
@@ -76,33 +64,6 @@ vec3 multi_bounce_ao(float ao, vec3 albedo) {
     return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
 }
 
-const uint GI_BUCKET_MASK = 524284u;
-const uint GI_TTL_FRAMES = 1200u;
-const uint GI_VFX_TTL_FRAMES = 12u;
-
-uint gi_pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
-float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
-
-uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
-    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
-                          (face * 2654435761u) ^ (lod * 2246822519u));
-    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
-    checksum = h2 | 1u;
-    return h1 & GI_BUCKET_MASK;
-}
-
-uint gi_face_bucket(vec3 nW) {
-    vec3 a = abs(nW);
-    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
-    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
-    return (nW.z >= 0.0) ? 4u : 5u;
-}
 
 vec3 decode_totk_normal(vec4 g3) {
     uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
@@ -145,33 +106,6 @@ void main() {
     bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
 
     int dbg = int(pc.opt.y + 0.5);
-
-    // One-shot 16-sample G-buffer numerical probe (written once on frame ~180 for exact channel decoding)
-    if ((gi_ubo.meta.w & 4u) != 0u) {
-        int W = int(pc.size.x), H = int(pc.size.y);
-        for (int r = 0; r < 4; r++) {
-            int sy = (H * (r * 2 + 1)) / 8;
-            if (px.y != sy) continue;
-            for (int c = 0; c < 4; c++) {
-                int sx = (W * (c * 2 + 1)) / 8;
-                if (px.x != sx) continue;
-                int idx = (r * 4 + c) * 5;
-                vec3 nv = vec3(0.0);
-                vec3 nw = vec3(0.0);
-                if (!is_sky) {
-                    nv = normal_at(px, view_pos(uv, z));
-                    nw = normalize(gi_ubo.cam_right.xyz * nv.x + gi_ubo.cam_up.xyz * nv.y + gi_ubo.cam_back.xyz * nv.z);
-                }
-                vec3 sc = imageLoad(scene, px).rgb;
-                float sl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
-                probe.samples[idx + 0] = vec4(nv, z);
-                probe.samples[idx + 1] = vec4(nw, sl);
-                probe.samples[idx + 2] = texelFetch(gbuf0, px, 0);
-                probe.samples[idx + 3] = texelFetch(gbuf1, px, 0);
-                probe.samples[idx + 4] = texelFetch(gbuf3, px, 0);
-            }
-        }
-    }
 
     if (dbg == 4) {
         float ld = clamp(log2(1.0 + z) / 10.0, 0.0, 1.0);

@@ -33,7 +33,6 @@
 #define OVH_UBO_SLOTS     32u
 #define OVH_UBO_STRIDE    256u
 #define OVH_GI_CELL_SIZE  0.35f
-#define OVH_PROBE_BYTES   ((VkDeviceSize)4096u)
 #define OVH_HIZ_MIPS      5u
 
 typedef struct {
@@ -70,16 +69,6 @@ typedef struct {
     int initialized;
 } OvhHiZ;
 
-typedef struct {
-    uint32_t frame_idx;
-    int snap_ok;
-    uint64_t cam_addr;
-    uint64_t depth_img, color_img, lin_img;
-    float cam_pos[3], cam_up[3];
-    float px, py, zfar, jx, jy;
-    float pz2, pz3, pw2, pw3;
-} OvhWTraceCpu;
-
 static struct {
     int cfg_loaded;
     volatile VkOverhaulCfg cfg;
@@ -107,9 +96,6 @@ static struct {
     int ao_hist_idx;
     int ssr_hist_idx;
     int water_hist_idx;
-    int water_diag_logged;
-    int wtrace_prev_dbg, wtrace_state, wtrace_cnt, wtrace_wait;
-    OvhWTraceCpu wtrace_cpu[32];
     uint64_t frame_c4_addr;
     int prev_vp_valid;
     float prev_cam_vp[16];
@@ -142,15 +128,6 @@ static struct {
     VkDeviceMemory ubo_mem;
     uint8_t *ubo_map;
     uint32_t ubo_slot;
-
-    VkBuffer probe_buf;
-    VkDeviceMemory probe_mem;
-    float *probe_map;
-    uint32_t probe_captured;
-    uint32_t probe_ready_frame;
-    int probe_logged;
-    int probe_rearmed;
-
     VkQueryPool qpool;
     float ts_period_ns;
     int q_primed;
@@ -758,16 +735,10 @@ static int init_overhaul(VkCtx *c) {
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                            &O.ubo_buf, &O.ubo_mem) ||
-        vkMapMemory(c->device, O.ubo_mem, 0, VK_WHOLE_SIZE, 0, (void **)&O.ubo_map) != VK_SUCCESS ||
-        !create_buffer_mem(c, OVH_PROBE_BYTES,
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                           &O.probe_buf, &O.probe_mem) ||
-        vkMapMemory(c->device, O.probe_mem, 0, VK_WHOLE_SIZE, 0, (void **)&O.probe_map) != VK_SUCCESS) {
-        rt_log("vk_overhaul: failed to allocate GI SSBO, camera ring UBO, or probe buffer");
+        vkMapMemory(c->device, O.ubo_mem, 0, VK_WHOLE_SIZE, 0, (void **)&O.ubo_map) != VK_SUCCESS) {
+        rt_log("vk_overhaul: failed to allocate GI SSBO, camera ring UBO");
         return 0;
     }
-    memset(O.probe_map, 0, (size_t)OVH_PROBE_BYTES);
 
     VkDescriptorSetLayoutBinding b_ao[6] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
@@ -784,7 +755,7 @@ static int init_overhaul(VkCtx *c) {
         {.binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
     };
-    VkDescriptorSetLayoutBinding b_comp[14] = {
+    VkDescriptorSetLayoutBinding b_comp[13] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
@@ -795,10 +766,9 @@ static int init_overhaul(VkCtx *c) {
         {.binding = 7, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 8, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 11, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 13, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 12, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
     };
     VkDescriptorSetLayoutBinding b_gi[6] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
@@ -830,7 +800,7 @@ static int init_overhaul(VkCtx *c) {
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
     };
-    VkDescriptorSetLayoutBinding b_water_ssr[11] = {
+    VkDescriptorSetLayoutBinding b_water_ssr[10] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
@@ -841,7 +811,6 @@ static int init_overhaul(VkCtx *c) {
         {.binding = 7, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 8, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 9, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 10, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
     };
     VkDescriptorSetLayoutBinding b_water_res[8] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
@@ -894,12 +863,12 @@ static int init_overhaul(VkCtx *c) {
     };
     if (!create_compute_pipe(c->device, overhaul_xegtao_spv, sizeof overhaul_xegtao_spv, b_ao, 6, &O.dsl_ao, &O.lay_ao, &O.pipe_ao) ||
         !create_compute_pipe(c->device, overhaul_volumetric_spv, sizeof overhaul_volumetric_spv, b_vol, 5, &O.dsl_vol, &O.lay_vol, &O.pipe_vol) ||
-        !create_compute_pipe(c->device, overhaul_composite_spv, sizeof overhaul_composite_spv, b_comp, 14, &O.dsl_comp, &O.lay_comp, &O.pipe_comp) ||
+        !create_compute_pipe(c->device, overhaul_composite_spv, sizeof overhaul_composite_spv, b_comp, 13, &O.dsl_comp, &O.lay_comp, &O.pipe_comp) ||
         !create_compute_pipe(c->device, overhaul_gi_cache_spv, sizeof overhaul_gi_cache_spv, b_gi, 6, &O.dsl_gi, &O.lay_gi, &O.pipe_gi) ||
         !create_compute_pipe(c->device, overhaul_sssr_spv, sizeof overhaul_sssr_spv, b_ssr, 7, &O.dsl_ssr, &O.lay_ssr, &O.pipe_ssr) ||
         !create_compute_pipe(c->device, overhaul_sssr_resolve_spv, sizeof overhaul_sssr_resolve_spv, b_ssr_res, 6, &O.dsl_ssr_res, &O.lay_ssr_res, &O.pipe_ssr_res) ||
         !create_compute_pipe(c->device, overhaul_hiz_spv, sizeof overhaul_hiz_spv, b_hiz, 3, &O.dsl_hiz, &O.lay_hiz, &O.pipe_hiz) ||
-        !create_compute_pipe(c->device, overhaul_water_ssr_spv, sizeof overhaul_water_ssr_spv, b_water_ssr, 11, &O.dsl_water_ssr, &O.lay_water_ssr, &O.pipe_water_ssr) ||
+        !create_compute_pipe(c->device, overhaul_water_ssr_spv, sizeof overhaul_water_ssr_spv, b_water_ssr, 10, &O.dsl_water_ssr, &O.lay_water_ssr, &O.pipe_water_ssr) ||
         !create_compute_pipe(c->device, overhaul_water_resolve_spv, sizeof overhaul_water_resolve_spv, b_water_res, 8, &O.dsl_water_res, &O.lay_water_res, &O.pipe_water_res) ||
         !create_compute_pipe(c->device, overhaul_water_apply_spv, sizeof overhaul_water_apply_spv, b_water_apply, 9, &O.dsl_water_apply, &O.lay_water_apply, &O.pipe_water_apply) ||
         !create_compute_pipe(c->device, overhaul_dof_spv, sizeof overhaul_dof_spv, b_dof, 5, &O.dsl_dof, &O.lay_dof, &O.pipe_dof) ||
@@ -1045,26 +1014,10 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         memcpy(u->proj_w, j->cam_zproj + 4, 4 * sizeof(float));
         u->proj_info[0] = j->pc[0]; u->proj_info[1] = j->pc[1]; u->proj_info[2] = j->pc[2]; u->proj_info[3] = znear_from_proj(u->proj_z, u->proj_w);
     }
-    if (O.probe_ready_frame == 0u) O.probe_ready_frame = 180u;
-    uint32_t probe_req = 0u;
-    if (!O.probe_captured && cam_valid && gbuf3_v && O.frame_idx >= O.probe_ready_frame) {
-        probe_req = 4u;
-        O.probe_captured = O.frame_idx;
-    } else if (O.probe_captured && !O.probe_logged && O.frame_idx >= O.probe_captured + 20u && O.probe_map) {
-        O.probe_logged = 1;
-        for (int i = 0; i < 16; i++) {
-            const float *s = O.probe_map + i * 20;
-            if (s[3] > 0.1f && s[3] < 900.0f) {
-                rt_log("vk_overhaul: PROBE[%02d] z=%.2f luma=%.3f nv=(%.3f,%.3f,%.3f) nw=(%.3f,%.3f,%.3f) g0=(%.3f,%.3f,%.3f,%.3f) g1=(%.3f,%.3f,%.3f,%.3f) g3=(%.3f,%.3f,%.3f,%.3f)",
-                       i, s[3], s[7], s[0], s[1], s[2], s[4], s[5], s[6],
-                       s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], s[16], s[17], s[18], s[19]);
-            }
-        }
-    }
     u->meta[0] = O.frame_idx;
     u->meta[1] = cam_valid ? 1u : 0u;
     u->meta[2] = gbuf1_v ? 1u : 0u;
-    u->meta[3] = (gbuf0_v ? 1u : 0u) | (gbuf3_v ? 2u : 0u) | probe_req | (O.prev_vp_valid ? 8u : 0u);
+    u->meta[3] = (gbuf0_v ? 1u : 0u) | (gbuf3_v ? 2u : 0u) | (O.prev_vp_valid ? 8u : 0u);
     memcpy(u->prev_vp, O.prev_cam_vp, sizeof u->prev_vp);
     u->p5_cfg[0] = (float)eff_ssr * 0.01f;
     u->p5_cfg[1] = (float)eff_wet * 0.01f;
@@ -1128,7 +1081,6 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
 
     VkDescriptorBufferInfo bi_gi = {O.gi_buf, 0, OVH_GI_BYTES};
     VkDescriptorBufferInfo bi_ubo = {O.ubo_buf, (VkDeviceSize)ubo_slot * OVH_UBO_STRIDE, sizeof(OvhGiUbo)};
-    VkDescriptorBufferInfo bi_probe = {O.probe_buf, 0, OVH_PROBE_BYTES};
 
     if (O.qpool && O.q_primed) {
         uint64_t ts[2] = {0, 0};
@@ -1194,12 +1146,6 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         if (strcmp(clear_reason, "teleport") == 0) {
             O.prev_vp_valid = 0;
             u->meta[3] &= ~8u;
-            if (!O.probe_rearmed) {
-                O.probe_rearmed = 1;
-                O.probe_captured = 0;
-                O.probe_logged = 0;
-                O.probe_ready_frame = O.frame_idx + 60u;
-            }
         }
         rt_log("vk_overhaul: cleared 8 MiB World-Space GI cache (%s)", clear_reason);
     }
@@ -1364,7 +1310,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     VkDescriptorImageInfo di_ssr_r = {O.samp_linear, O.ssr_hist_t[cur_hist].view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_ao_hist_in = {O.samp_linear, O.ao_hist_t[prev_ao_hist].view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_ao_hist_out = {VK_NULL_HANDLE, O.ao_hist_t[cur_ao_hist].view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet w_comp[14] = {
+    VkWriteDescriptorSet w_comp[13] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_scene_rw},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_r},
@@ -1375,13 +1321,12 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_probe},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_r},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_hist_in},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 13, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_hist_out},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_r},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_hist_in},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_hist_out},
     };
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_comp);
-    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_comp, 0, 14, w_comp);
+    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_comp, 0, 13, w_comp);
     vkCmdPushConstants(cb, O.lay_comp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_comp, pc_comp);
     vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
 
@@ -1426,10 +1371,6 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     vk_overhaul_get_cfg(&cfg);
     int eff_water = cfg.water_on ? cfg.water_strength : 0;
     int eff_dof   = cfg.dof_on   ? cfg.dof_strength   : 0;
-    if (cfg.debug_view != 15) {
-        O.wtrace_state = 0;
-        O.wtrace_prev_dbg = cfg.debug_view;
-    }
     if (!O.ok || !O.frame_ready || !cfg.enabled || (eff_water <= 0 && eff_dof <= 0 && cfg.debug_view != 15)) {
         O.stats.water_ms = O.stats.dof_ms = 0.0f;
         O.q2_w_primed = 0;
@@ -1482,12 +1423,6 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     } else {
         wu->meta[3] &= ~8u;
         O.prev_water_vp_valid = 0;
-    }
-    if (!O.water_diag_logged && O.frame_idx >= 300u) {
-        O.water_diag_logged = 1;
-        rt_log("vk_overhaul: water diag: snap_ok=%d cam_addr=0x%llx base_c4=0x%llx px=%.3f py=%.3f zfar=%.1f jx=%.3f jy=%.3f hiz=%ux%u prev_vp=%d",
-               w_snap_ok, (unsigned long long)cam_addr, (unsigned long long)O.frame_c4_addr,
-               wu->proj_info[0], wu->proj_info[1], wu->proj_info[2], jx, jy, O.hiz.w, O.hiz.h, O.prev_water_vp_valid);
     }
 
     VkCommandBuffer cb = ex->cb;
@@ -1570,58 +1505,12 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
         float j_uv_x = jx / (float)w;
         float j_uv_y = jy / (float)h;
 
-        float probe_slot = -1.0f;
-        if (cfg.debug_view == 15) {
-            if (O.wtrace_prev_dbg != 15) {
-                O.wtrace_state = 1;
-                O.wtrace_cnt = 0;
-                O.wtrace_wait = 20;
-            }
-            O.wtrace_prev_dbg = 15;
-            if (O.wtrace_state == 1) {
-                if (--O.wtrace_wait <= 0) { O.wtrace_state = 2; O.wtrace_cnt = 0; }
-            } else if (O.wtrace_state == 2) {
-                int s = O.wtrace_cnt;
-                probe_slot = (float)s;
-                OvhWTraceCpu *tc = &O.wtrace_cpu[s];
-                tc->frame_idx = O.frame_idx;
-                tc->snap_ok = w_snap_ok;
-                tc->cam_addr = cam_addr;
-                tc->depth_img = (uint64_t)(uintptr_t)depth->image;
-                tc->color_img = (uint64_t)(uintptr_t)color->image;
-                tc->lin_img = (uint64_t)(uintptr_t)(O.frame_depth_img ? O.frame_depth_img->image : VK_NULL_HANDLE);
-                memcpy(tc->cam_pos, wu->cam_pos, 12);
-                memcpy(tc->cam_up, wu->cam_up, 12);
-                tc->px = wu->proj_info[0]; tc->py = wu->proj_info[1]; tc->zfar = wu->proj_info[2];
-                tc->jx = jx; tc->jy = jy;
-                tc->pz2 = wu->proj_z[2]; tc->pz3 = wu->proj_z[3];
-                tc->pw2 = wu->proj_w[2]; tc->pw3 = wu->proj_w[3];
-                if (++O.wtrace_cnt >= 32) { O.wtrace_state = 3; O.wtrace_wait = 10; }
-            } else if (O.wtrace_state == 3) {
-                if (--O.wtrace_wait <= 0 && O.probe_map) {
-                    for (int s = 0; s < 32; s++) {
-                        const OvhWTraceCpu *tc = &O.wtrace_cpu[s];
-                        const float *p0 = O.probe_map + (s * 2 + 0) * 10;
-                        const float *p1 = O.probe_map + (s * 2 + 1) * 10;
-                        rt_log("vk_overhaul: WTRACE[%02d] f=%u snap=%d cam=0x%llx d=%llx c=%llx l=%llx pos=(%.3f,%.3f,%.3f) up=(%.4f,%.4f,%.4f) j=(%.3f,%.3f) | P0(w=%.0f zs=%.3f zo=%.3f wy=%.3f hit=%.0f huv=(%.4f,%.4f) hz=%.2f lum=%.3f cf=%.2f) | P1(w=%.0f zs=%.3f zo=%.3f wy=%.3f hit=%.0f huv=(%.4f,%.4f) hz=%.2f lum=%.3f cf=%.2f)",
-                               s, tc->frame_idx, tc->snap_ok, (unsigned long long)tc->cam_addr,
-                               (unsigned long long)(tc->depth_img & 0xFFFFu), (unsigned long long)(tc->color_img & 0xFFFFu), (unsigned long long)(tc->lin_img & 0xFFFFu),
-                               tc->cam_pos[0], tc->cam_pos[1], tc->cam_pos[2],
-                               tc->cam_up[0], tc->cam_up[1], tc->cam_up[2], tc->jx, tc->jy,
-                               p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p0[8], p0[9],
-                               p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7], p1[8], p1[9]);
-                    }
-                    O.wtrace_state = 4;
-                }
-            }
-        }
 
         float pc_ws[16] = {(float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
                            (float)w, (float)h, (float)(O.frame_idx & 63u), 0.0f,
                            j_uv_x, j_uv_y, wave_t, 0.0f,
-                           (float)O.hiz.w, (float)O.hiz.h, probe_slot, 0.0f};
-        VkDescriptorBufferInfo bi_probe = {O.probe_buf, 0, OVH_PROBE_BYTES};
-        VkWriteDescriptorSet w_ws[11] = {
+                           (float)O.hiz.w, (float)O.hiz.h, -1.0f, 0.0f};
+        VkWriteDescriptorSet w_ws[10] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_d32},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_lin},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sc_s},
@@ -1632,10 +1521,9 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_wm_out},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_probe},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_water_ssr);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_water_ssr, 0, 11, w_ws);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_water_ssr, 0, 10, w_ws);
         vkCmdPushConstants(cb, O.lay_water_ssr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ws, pc_ws);
         vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
 
@@ -1912,9 +1800,6 @@ void vk_overhaul_release(void) {
     destroy_target(c->device, &O.dummy_r8);
     if (O.vfx_flag_buf) { vkDestroyBuffer(c->device, O.vfx_flag_buf, NULL); O.vfx_flag_buf = VK_NULL_HANDLE; }
     if (O.vfx_flag_mem) { vkFreeMemory(c->device, O.vfx_flag_mem, NULL); O.vfx_flag_mem = VK_NULL_HANDLE; }
-    if (O.probe_map && O.probe_mem) { vkUnmapMemory(c->device, O.probe_mem); O.probe_map = NULL; }
-    if (O.probe_buf) { vkDestroyBuffer(c->device, O.probe_buf, NULL); O.probe_buf = VK_NULL_HANDLE; }
-    if (O.probe_mem) { vkFreeMemory(c->device, O.probe_mem, NULL); O.probe_mem = VK_NULL_HANDLE; }
     if (O.ubo_map && O.ubo_mem) { vkUnmapMemory(c->device, O.ubo_mem); O.ubo_map = NULL; }
     if (O.ubo_buf) { vkDestroyBuffer(c->device, O.ubo_buf, NULL); O.ubo_buf = VK_NULL_HANDLE; }
     if (O.ubo_mem) { vkFreeMemory(c->device, O.ubo_mem, NULL); O.ubo_mem = VK_NULL_HANDLE; }
@@ -1963,7 +1848,7 @@ void vk_overhaul_release(void) {
     if (O.dsl_vfx_apply) vkDestroyDescriptorSetLayout(c->device, O.dsl_vfx_apply, NULL);
     if (O.samp_nearest) vkDestroySampler(c->device, O.samp_nearest, NULL);
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
-    O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.water_diag_logged = O.frame_ready = 0;
+    O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.frame_ready = 0;
     O.qpool = VK_NULL_HANDLE;
     O.qpool2 = VK_NULL_HANDLE;
     O.q2_w_primed = O.q2_v_primed = 0;

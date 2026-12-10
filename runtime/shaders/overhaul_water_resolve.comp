@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 // Clean-room MIT Optical Virtual-Point Temporal Water Reflection Resolve (overhaul_water_resolve.comp)
 // Phase 12: FP16 Reinhard color/variance math + FP32 depth/world/prev_vp reprojection via exact virtual
@@ -13,18 +15,7 @@ layout(binding = 3, rgba16f) uniform writeonly image2D water_hist_out;
 layout(binding = 4) uniform sampler2D d32_depth;
 layout(binding = 5) uniform sampler2D lin_depth;
 layout(binding = 6) uniform sampler2D gbuf3;
-layout(binding = 7, std140) uniform GiCam {
-    vec4 cam_right;
-    vec4 cam_up;
-    vec4 cam_back;
-    vec4 cam_pos;
-    vec4 proj_info;
-    uvec4 meta;       // bit1 = g3, bit3 = prev_vp valid
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
+OVERHAUL_GICAM_PREFIX(7)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 // Clean-room MIT Compute Visibility-Bitmask XeGTAO + SSIL Colored Indirect Bounce
@@ -12,18 +14,7 @@ layout(binding = 2, rgba16f) uniform writeonly image2D ao_ssil_out; // rgb = SSI
 layout(binding = 3, std430) readonly buffer GiHashGrid {
     uvec4 cells[]; // .x = checksum|1, .y = packHalf2x16(rad.rg), .z = packHalf2x16(rad.b, conf), .w = lastFrame
 } gi;
-layout(binding = 4, std140) uniform GiCam {
-    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
-    vec4 cam_up;      // xyz = up,    w = gi_strength (0..1.5)
-    vec4 cam_back;    // xyz = back,  w = 0.0
-    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
-    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
-    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags
-    vec4 prev_vp[4];
-    vec4 p5_cfg;
-    vec4 proj_z;
-    vec4 proj_w;
-    vec4 p5_extra;
+OVERHAUL_GICAM_PREFIX(4)
 } gi_ubo;
 layout(binding = 5) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
 
@@ -109,33 +100,6 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
-const uint GI_BUCKET_MASK = 524284u;
-const uint GI_TTL_FRAMES = 1200u;
-const uint GI_VFX_TTL_FRAMES = 12u;
-
-uint gi_pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
-float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
-
-uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
-    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
-                          (face * 2654435761u) ^ (lod * 2246822519u));
-    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
-    checksum = h2 | 1u;
-    return h1 & GI_BUCKET_MASK;
-}
-
-uint gi_face_bucket(vec3 nW) {
-    vec3 a = abs(nW);
-    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
-    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
-    return (nW.z >= 0.0) ? 4u : 5u;
-}
 
 vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
     float cellSize = gi_cell_size(lod);
