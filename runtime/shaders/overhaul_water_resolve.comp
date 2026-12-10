@@ -131,6 +131,8 @@ void main() {
     bool hist_ok = ((gi_ubo.meta.w & 8u) != 0u) && (gi_ubo.meta.y != 0u);
     bool have_hist = false;
     vec4 h = vec4(0.0);
+    float hist_z = -1.0;  // view-Z of reprojected virtual point (for mover validation)
+    vec2 puv = vec2(-1.0);
     if (hist_ok) {
         vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
         vec3 p = view_pos(uv, z_w);
@@ -143,10 +145,13 @@ void main() {
                          dot(gi_ubo.prev_vp[2], wp), dot(gi_ubo.prev_vp[3], wp));
         if (clip.w > 1e-4) {
             vec2 ndc = clip.xy / clip.w;
-            vec2 puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             if (puv.x > 0.002 && puv.x < 0.998 && puv.y > 0.002 && puv.y < 0.998) {
                 h = textureLod(water_hist_in, puv, 0.0);
                 have_hist = (h.a > 0.02);
+                // View-Z of the virtual point in current camera space.
+                vec3 pv_cur = p_virt - gi_ubo.cam_pos.xyz;
+                hist_z = -dot(pv_cur, gi_ubo.cam_back.xyz);
             }
         }
     }
@@ -154,8 +159,29 @@ void main() {
     // Miss persistence path: keep reprojected reflection and decay smoothly (~1.2s visible persistence)
     if (!has_cur || cur_conf <= 0.05hf) {
         if (have_hist && h.a > 0.025) {
-            float decay_conf = clamp(h.a * 0.975, 0.0, 1.0);
-            imageStore(water_hist_out, px, vec4(max(h.rgb, vec3(0.0)), decay_conf));
+            // Mover validation (Link reflection ghosting fix): the virtual point
+            // was computed with last frame's hit distance. If current depth at
+            // the reprojected texel is significantly farther than hist_z, the
+            // hit surface moved away (character left) - kill persistence now
+            // instead of decaying a stale reflection at his previous position.
+            float decay = 0.975;
+            // Mover validation: neighbours hit a character this frame but the
+            // centre missed -> Link's reflection just moved off this pixel.
+            // Persisting here paints his reflection at his previous position
+            // (the 0.975 camera-only reprojection cannot track him). Decay
+            // fast instead; static occlusions (no char nearby) keep 0.975.
+            if (hit_is_char) decay = 0.55;
+            else if (hist_z > 0.0 && have_hist) {
+                ivec2 hpx = ivec2(clamp(puv, vec2(0.0), vec2(0.999)) * pc.size.xy);
+                float cur_z = lin_to_z(texelFetch(lin_depth, clamp(hpx, ivec2(0), full_max), 0).x);
+                if (cur_z > hist_z * 1.25 + 0.5) decay = 0.0;
+            }
+            float decay_conf = clamp(h.a * decay, 0.0, 1.0);
+            if (decay_conf > 0.025) {
+                imageStore(water_hist_out, px, vec4(max(h.rgb, vec3(0.0)), decay_conf));
+            } else {
+                imageStore(water_hist_out, px, vec4(0.0));
+            }
         } else {
             imageStore(water_hist_out, px, vec4(0.0));
         }
