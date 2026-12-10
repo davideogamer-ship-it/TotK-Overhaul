@@ -74,3 +74,7 @@ desktop.ini
 
 # Agent task worktrees (tools/worktree.py)
 /.worktrees/
+
+# Overhaul run staging (tools/setup_run_dir.py): isolated saves, shader-cache copy,
+# generated Nintendo-derived mods and logs. Never commit game-derived or personal data.
+/run/
