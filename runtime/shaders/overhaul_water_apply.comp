@@ -1,0 +1,171 @@
+#version 450
+// Clean-room MIT Full-Resolution Pre-DLAA Water SSR Fresnel Composite (overhaul_water_apply.comp)
+// Phase 9: Reads temporally-resolved water reflections (pure linear float conf), jitter-exact Schlick Fresnel
+// (IOR 1.333 -> F0 0.0204), 8..45 mm shoreline meniscus feathering, and surgical DLAA reactive mask.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D d32_depth;
+layout(binding = 1) uniform sampler2D lin_depth;
+layout(binding = 2) uniform sampler2D gbuf3;
+layout(binding = 3) uniform sampler2D gbuf0;
+layout(binding = 4) uniform sampler2D water_ssr_in;
+layout(binding = 5, r11f_g11f_b10f) uniform image2D scene;
+layout(binding = 6, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;   // x = water_strength, y = debug_view
+    vec4 sun_dir;
+    vec4 env_tint;
+} gi_ubo;
+layout(binding = 7, r8) uniform image2D dlss_mask;
+layout(binding = 8) uniform sampler2D water_meta_in;
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
+    vec4 pad1;  // x: has_dlss_mask (0 or 1), y: jitter_uv.x, z: jitter_uv.y, w: 0
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+float lin_to_z(float d) {
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+float linearize_d32(float d) {
+    float z_ndc = d * 2.0 - 1.0;
+    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
+    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
+    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
+    return clamp(z, 0.05, gi_ubo.proj_info.z);
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 u = uv - pc.pad1.yz;
+    vec2 ndc = u * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 full_max = ivec2(pc.size.xy) - 1;
+    if (px.x > full_max.x || px.y > full_max.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    int dbg = int(gi_ubo.p5_extra.y + 0.5);
+
+    float d_lin = texelFetch(lin_depth, px, 0).x;
+    float z_opaque = lin_to_z(d_lin);
+    float z_scene = linearize_d32(texelFetch(d32_depth, px, 0).x);
+
+    bool is_trans_water = (z_scene > 0.15 && z_scene < 240.0 && z_scene < z_opaque - 0.008);
+    bool is_water = is_trans_water;
+    if (!is_water && d_lin > 0.0 && d_lin < 0.995 && z_opaque < 240.0 && ((gi_ubo.meta.w & 2u) != 0u)) {
+        vec4 g3 = texelFetch(gbuf3, px, 0);
+        if (g3.a > 0.90) {
+            float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).g : 0.0;
+            uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+            if (obj_class < 0.08 && (b >> 2u) >= 58u) {
+                vec3 n3 = decode_totk_normal(g3);
+                vec3 n3W = normalize(gi_ubo.cam_right.xyz * n3.x + gi_ubo.cam_up.xyz * n3.y + gi_ubo.cam_back.xyz * n3.z);
+                is_water = (n3W.y > 0.86);
+            }
+        }
+    }
+
+    if (!is_water) {
+        if (dbg == 15) imageStore(scene, px, vec4(0.01, 0.01, 0.015, 1.0));
+        return;
+    }
+
+    vec4 wr = texelFetch(water_ssr_in, px, 0);
+    float w_conf = clamp(wr.a, 0.0, 1.0);
+    if (w_conf < 0.05) {
+        const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        vec3 acc_rgb = vec3(0.0);
+        float wsum = 0.0;
+        for (int i = 0; i < 4; i++) {
+            vec4 nwr = texelFetch(water_ssr_in, clamp(px + offs[i], ivec2(0), full_max), 0);
+            float na = clamp(nwr.a, 0.0, 1.0);
+            if (na > 0.05) {
+                acc_rgb += nwr.rgb * na;
+                wsum += na;
+            }
+        }
+        if (wsum > 0.01) {
+            wr.rgb = acc_rgb / wsum;
+            w_conf = min(wsum * 0.25, 1.0);
+        }
+    }
+
+    if (dbg == 15) {
+        vec3 vis = (w_conf > 0.01) ? ((wr.rgb / (vec3(1.0) + wr.rgb)) * 0.45) : vec3(0.04, 0.22, 0.35);
+        imageStore(scene, px, vec4(vis, 1.0));
+        return;
+    }
+
+    vec4 cur = imageLoad(scene, px);
+    // Physically rough white water splash foam only (HDR-calibrated so sunlit water waves are never affected!)
+    float cur_luma = dot(cur.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float cur_max = max(cur.r, max(cur.g, cur.b));
+    float cur_min = min(cur.r, min(cur.g, cur.b));
+    float cur_sat = (cur_max - cur_min) / max(cur_max, 1e-4);
+    float foam_mask = smoothstep(0.65, 1.35, cur_luma) * (1.0 - smoothstep(0.06, 0.18, cur_sat));
+
+    float z_w = z_scene;
+    vec3 p = view_pos(uv, z_w);
+    vec3 v = normalize(-p);
+
+    float blend_w = 0.0;
+    if (gi_ubo.p5_extra.x > 0.001 && w_conf > 0.001) {
+        vec3 nV = normalize(vec3(gi_ubo.cam_right.y, gi_ubo.cam_up.y, gi_ubo.cam_back.y));
+        float ndotv = clamp(dot(nV, v), 0.02, 1.0);
+        // Physical water Schlick Fresnel (IOR = 1.333 -> F0 = 0.0204) + smooth 8..45 mm shoreline meniscus fade
+        float fresnel = 0.0204 + 0.9796 * pow(1.0 - ndotv, 5.0);
+        float shore_fade = is_trans_water ? smoothstep(0.008, 0.045, z_opaque - z_scene) : 1.0;
+        blend_w = clamp(fresnel * 1.15 + 0.06, 0.06, 0.90) * gi_ubo.p5_extra.x * w_conf * (1.0 - foam_mask * 0.85) * shore_fade;
+    }
+
+    // Surgical DLAA reactive mask: strictly Link's moving reflection and bright white splash foam only
+    // (never reset DLAA history across the whole lake on camera movement; water_resolve handles temporal stability)
+    if (pc.pad1.x > 0.5) {
+        float refl_reactive = 0.0;
+        if (blend_w > 0.03) {
+            float meta_x = texelFetch(water_meta_in, px, 0).x;
+            bool hit_is_char = (meta_x < -0.01);
+            if (!hit_is_char && abs(meta_x) < 0.05) {
+                const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                for (int i = 0; i < 4; i++) {
+                    if (texelFetch(water_meta_in, clamp(px + offs[i], ivec2(0), full_max), 0).x < -0.01) hit_is_char = true;
+                }
+            }
+            if (hit_is_char) refl_reactive = 0.85;
+        }
+        float reactive = max(refl_reactive * smoothstep(0.03, 0.18, blend_w), foam_mask * 0.90);
+        if (reactive > 0.05) {
+            float prev_m = imageLoad(dlss_mask, px).r;
+            if (reactive > prev_m) imageStore(dlss_mask, px, vec4(reactive, 0.0, 0.0, 0.0));
+        }
+    }
+
+    if (blend_w <= 0.001) return;
+
+    vec3 out_c = mix(cur.rgb, wr.rgb, blend_w);
+    imageStore(scene, px, vec4(max(out_c, vec3(0.0)), cur.a));
+}

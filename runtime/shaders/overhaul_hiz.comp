@@ -1,0 +1,70 @@
+#version 450
+// Clean-room MIT 5-Mip Linear View-Z Min/Max Depth Pyramid Builder (overhaul_hiz.comp)
+// Mode 0: Linearizes 2x2 full-res D32F depth into Mip 0 (RG32F: .x = min view-Z, .y = max view-Z).
+// Mode 1: Downsamples Mip (m-1) -> Mip m via 2x2 (min, max).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src_tex;
+layout(binding = 1, rg32f) uniform writeonly image2D dst_mip;
+layout(binding = 2, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+    vec4 sun_dir;
+    vec4 env_tint;
+} gi_ubo;
+
+layout(push_constant) uniform Params {
+    vec4 dims;  // x: dst_w, y: dst_h, z: src_w, w: src_h
+    vec4 cfg;   // x: mode (0 = linearize D32F, 1 = min/max downsample)
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+float linearize_d32(float d) {
+    float z_ndc = d * 2.0 - 1.0;
+    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
+    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
+    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
+    return clamp(z, 0.05, gi_ubo.proj_info.z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dst_max = ivec2(pc.dims.xy) - 1;
+    if (px.x > dst_max.x || px.y > dst_max.y) return;
+
+    ivec2 src_max = ivec2(pc.dims.zw) - 1;
+    ivec2 base = px * 2;
+    ivec2 s00 = clamp(base,                ivec2(0), src_max);
+    ivec2 s10 = clamp(base + ivec2(1, 0),  ivec2(0), src_max);
+    ivec2 s01 = clamp(base + ivec2(0, 1),  ivec2(0), src_max);
+    ivec2 s11 = clamp(base + ivec2(1, 1),  ivec2(0), src_max);
+
+    float min_z, max_z;
+    if (pc.cfg.x < 0.5) {
+        float z00 = linearize_d32(texelFetch(src_tex, s00, 0).x);
+        float z10 = linearize_d32(texelFetch(src_tex, s10, 0).x);
+        float z01 = linearize_d32(texelFetch(src_tex, s01, 0).x);
+        float z11 = linearize_d32(texelFetch(src_tex, s11, 0).x);
+        min_z = min(min(z00, z10), min(z01, z11));
+        max_z = max(max(z00, z10), max(z01, z11));
+    } else {
+        vec2 z00 = texelFetch(src_tex, s00, 0).xy;
+        vec2 z10 = texelFetch(src_tex, s10, 0).xy;
+        vec2 z01 = texelFetch(src_tex, s01, 0).xy;
+        vec2 z11 = texelFetch(src_tex, s11, 0).xy;
+        min_z = min(min(z00.x, z10.x), min(z01.x, z11.x));
+        max_z = max(max(z00.y, z10.y), max(z01.y, z11.y));
+    }
+
+    imageStore(dst_mip, px, vec4(min_z, max_z, 0.0, 0.0));
+}

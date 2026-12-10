@@ -36,7 +36,7 @@ enum {
 };
 
 // One render target of OP_SET_RT, resolved to its vk_texture.c image for the current command buffer.
-typedef struct {
+typedef struct VkExecTarget {
     const tex_t *tex;                    // texture pin of ex->rt (nvn_pins_sweep keeps it); NULL: no target in this slot
     VkImage image;                       // VK_NULL_HANDLE: no target or not renderable (logged once)
     VkFormat format;                     // view format: the view's when it reinterprets a same-size format
@@ -68,7 +68,7 @@ typedef struct {
 // A record the scan of a chunked replay planned before an op: a contact shadow march (vk_contact.c: vk_contact_plan
 // decides it in replay order, vk_contact_exec records it), or DLSS's copy of the lit scene or its evaluation
 // (vk_dlaa.c: vk_dlaa_plan, vk_dlaa_exec). The chunk that holds the op records it.
-enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS };
+enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS, VK_JOB_VFX_GI };
 typedef struct VkExecJob {
     const void *op;                      // vk_exec.c: the op it precedes in a scanned submission
     int kind;                            // VK_JOB_*
@@ -77,6 +77,11 @@ typedef struct VkExecJob {
                                          // (mask) or the scaling pass's target (evaluation; no tex: in place)
     VkExecTarget sun;                    // contact: the half-resolution lighting target whose alpha is sun visibility
                                          // (no img: none in this frame)
+    VkExecTarget gbuf0, gbuf1, gbuf3;    // Overhaul: color[0] (IDs/mat), color[1] (sRGB albedo), color[3] (normals/mat)
+    float cam_basis[16];                 // Overhaul: rows 0..2 = cam right/up/back (.w=0), row 3 = cam_pos (.w=1.0 valid)
+    float cam_vp[16];                    // Overhaul: c4 rows 3..6 row-major 4x4 view-projection for temporal reprojection
+    float cam_zproj[8];                  // Overhaul: c4 rows 9..10 (pz, pw) for exact D32F -> view-Z linearization
+    uint64_t cam_addr;                   // Overhaul: guest address of c4 camera block for atomic vk_usnap_bytes lookup
     float pc[16];                        // the march's push constants
 } VkExecJob;
 

@@ -14,6 +14,7 @@ extern "C" {
 #include "input.h"
 #include "input_win.h"
 #include "ui/menu.h"
+#include "vk_overhaul.h"
 }
 
 static ImGuiKey key_of(WPARAM vk) {
@@ -54,6 +55,11 @@ extern "C" int menu_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res)
         }
         if (w == VK_F10) {   // also keeps F10 from opening the window menu
             if (!(l & (1 << 30))) menu_perf_cycle();
+            *res = 0;
+            return 1;
+        }
+        if (w == VK_INSERT && !(l & (1 << 30))) {
+            vk_overhaul_toggle();
             *res = 0;
             return 1;
         }

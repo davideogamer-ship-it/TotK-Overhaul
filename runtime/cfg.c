@@ -57,7 +57,9 @@ static const char *const known[] = {
     "MEM_RESERVE_MIB", "MENU_CURSOR", "MENU_CURSOR_LOG", "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MODS_DIR", "MODS_DISABLED", "MODS_NO_CODE", "MODS_ORDER", "MODS_REBUILD", "MODS_WITHOUT_CODE", "MOD_LAYOUT", "MOTION", "MOUSE_AIM_SCALE", "MOUSE_MODE", "MOUSE_DIRECT_PATCH", "MOUSE_SENS", "MOVIE_ASPECT", "MOVIE_HOST", "MOVIE_PACE",
     "MVOBJ_ALL", "MVOBJ_BANKS", "MVOBJ_EQUAL", "MVOBJ_EXACT", "MVOBJ_EXEC", "MVOBJ_NOC4", "MVOBJ_ONLY", "MVOBJ_TIMES", "MVPREV_CHECK", "MVPREV_GROW", "MVPREV_SKIP", "MVPREV_TRUST", "MV_CHECK",
     "MV_SURVEY", "NULL_ATTACH",
-    "ONE_PER_CORE", "OPERATION_MODE", "OPTREF_GUARD", "OUTPUT_RES", "PAD_BACKGROUND", "PAD_LAYOUT", "PASS_CRUMBS", "PATCH_OUTPUT", "PATCH_SCENE", "PCORE", "PCSS", "PCSS_K", "PERF_CENSUS", "PERF_OVERLAY", "PERF_SLOW_MS", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT", "PLUGIN_TICK_OFFSET", "PLUGIN_TRACE", "POINTER_IMAGE",
+    "ONE_PER_CORE", "OPERATION_MODE", "OPTREF_GUARD", "OUTPUT_RES",
+    "OVERHAUL", "OVERHAUL_AO", "OVERHAUL_AO_RADIUS", "OVERHAUL_DOF", "OVERHAUL_FLAGS", "OVERHAUL_FOG", "OVERHAUL_GI", "OVERHAUL_LOD_BIAS", "OVERHAUL_PRESET", "OVERHAUL_SKIN", "OVERHAUL_SSIL", "OVERHAUL_SSR", "OVERHAUL_WATER", "OVERHAUL_WET",
+    "PAD_BACKGROUND", "PAD_LAYOUT", "PASS_CRUMBS", "PATCH_OUTPUT", "PATCH_SCENE", "PCORE", "PCSS", "PCSS_K", "PERF_CENSUS", "PERF_OVERLAY", "PERF_SLOW_MS", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT", "PLUGIN_TICK_OFFSET", "PLUGIN_TRACE", "POINTER_IMAGE",
     "PREWARM_XLATE", "PROBE_MOVIE", "PROBE_MOVIE_BENCH", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
     "PROFILE_MAIN", "PROFILE_RENDER", "PROMPTS", "PUSH_SKIP", "PUSH_STAGE", "QUICKLOAD_KEY", "QUICKSAVE", "QUICKSAVE_KEY", "RDOC", "RDOC_DIR", "RDOC_DLL", "REALTIME", "REC_ASYNC", "REC_END", "REC_SPIN_US", "REEXEC", "REFLEX",
     "RENDER_SCALE", "REPLAY_ASYNC", "REPLAY_CHUNKS", "REPLAY_CHUNK_DRAWS", "REPLAY_SKEW_US", "REPLAY_STATE_CHECK", "REPLAY_WORKERS",
@@ -127,6 +129,10 @@ static const struct { const char *key, *section; } sections[] = {
     {"GAMEPLAY_ROTATION_SENSITIVITY", "gameplay tweaks"}, {"GAMEPLAY_DISTANCE_SENSITIVITY", "gameplay tweaks"},
     {"GAMEPLAY_ITEM_SENSITIVITY", "gameplay tweaks"},
     {"GAMEPLAY_WEAPON_WHEEL", "gameplay tweaks"}, {"GAMEPLAY_WEAPON_SENSITIVITY", "gameplay tweaks"},
+    {"OVERHAUL", "overhaul"}, {"OVERHAUL_PRESET", "overhaul"}, {"OVERHAUL_AO", "overhaul"},
+    {"OVERHAUL_AO_RADIUS", "overhaul"}, {"OVERHAUL_SSIL", "overhaul"}, {"OVERHAUL_GI", "overhaul"},
+    {"OVERHAUL_FOG", "overhaul"}, {"OVERHAUL_DOF", "overhaul"}, {"OVERHAUL_FLAGS", "overhaul"}, {"OVERHAUL_LOD_BIAS", "overhaul"},
+    {"OVERHAUL_SSR", "overhaul"}, {"OVERHAUL_WATER", "overhaul"}, {"OVERHAUL_WET", "overhaul"}, {"OVERHAUL_SKIN", "overhaul"},
 };
 
 // The settings the menu shows: the value in effect when the key is unset, and what the key accepts. The only place a
@@ -146,7 +152,7 @@ static const CfgMeta metas[] = {
     {"SCENE_UPSCALER", "off", "off|dlss|fsr3|fsr4", RESTART}, {"DLAA", "0", "0|1", RESTART},
     {"DLSS", "dlaa", "dlaa|quality|balanced|performance|ultra_performance", LIVE},
     {"FSR_SHARPNESS", "80", "0..100", LIVE},   // vk_dlaa.c fsr_evaluate
-    {"DLSS_PRESET", "default", "default|k|j", LIVE}, {"DLSS_FIXED_EXPOSURE", "0", "0|1", LIVE}, {"DLAA_EFFECTS_AFTER", "0", "0|1", LIVE},
+    {"DLSS_PRESET", "default", "default|k|j|m|l", LIVE}, {"DLSS_FIXED_EXPOSURE", "0", "0|1", LIVE}, {"DLAA_EFFECTS_AFTER", "0", "0|1", LIVE},
     {"DLSS_CHAR_MASK", "65", "0|35|65|100", LIVE}, {"REFLEX", "off", "off|auto|on|boost", RESTART}, {"FXAA", "1", "0|1", LIVE},
     {"LOD_STEADY", "0", "0|1", RESTART},   // sets steady
     {"ASPECT", "fit", "fit|stretch", LIVE}, {"MOVIE_ASPECT", "keep", "keep|stretch", LIVE}, {"FOV", "100", "70..140", LIVE},
@@ -164,6 +170,13 @@ static const CfgMeta metas[] = {
     {"SHADOW_SCALE", "1", "1..4", RESTART},
     {"SHADOW_RANGE", "100", "50..400", RESTART}, {"GRASS_RANGE", "100", "50..400", RESTART}, {"CONTACT_SHADOWS", "0", "0..100", RESTART},
     {"PCSS", "0", "0..200", RESTART},
+    {"OVERHAUL", "1", "0|1", LIVE}, {"OVERHAUL_PRESET", "2", "0..4", LIVE},
+    {"OVERHAUL_AO", "75", "0..100", LIVE}, {"OVERHAUL_AO_RADIUS", "110", "40..200", LIVE},
+    {"OVERHAUL_SSIL", "85", "0..130", LIVE}, {"OVERHAUL_GI", "85", "0..130", LIVE},
+    {"OVERHAUL_SSR", "80", "0..120", LIVE}, {"OVERHAUL_WATER", "85", "0..100", LIVE}, {"OVERHAUL_WET", "35", "0..100", LIVE},
+    {"OVERHAUL_SKIN", "40", "0..100", LIVE},
+    {"OVERHAUL_FOG", "45", "0..100", LIVE}, {"OVERHAUL_DOF", "45", "0..100", LIVE},
+    {"OVERHAUL_FLAGS", "511", "0..1023", LIVE}, {"OVERHAUL_LOD_BIAS", "-50", "-100..0", RESTART},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE}, {"FPS60", "1", "0|1", LIVE}, {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"FRAME_GEN", "off", "off|fsr3", LIVE},   // the generator; vk_fg.cpp vk_fg_engine maps it

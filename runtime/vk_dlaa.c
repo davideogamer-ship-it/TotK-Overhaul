@@ -32,6 +32,7 @@
 #include "vk_ffx.h"
 #include "vk_fg.h"
 #include "vk_fsr3.h"
+#include "vk_overhaul.h"
 #include "vk_rec.h"
 #include "dlaa_mv_spv.h"
 
@@ -300,7 +301,7 @@ int vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available; }
 // (vk_dlaa_swap_img, applied by vk_exec_draw.c tex_info): whichever shader scales, it scales DLSS's picture.
 static struct {
     VkExecTarget color, depth;   // the armed pair, valid in the frame it was armed
-    int armed, done, gbuf;       // this frame: armed on the light target, DLAA ran, the G-buffer was drawn
+    int armed, done, gbuf, vfx_gi_done; // this frame: armed on the light target, DLAA ran, the G-buffer was drawn, VFX GI ran
     uint32_t gbuf_w;             // the widest G-buffer's width this frame
     VkImage nodepth;             // this frame: a G-buffer-size target drawn without depth while nothing was armed
     int ended, up;               // this frame: the scene is drawn (jitter over), DLSS wrote the scaled output
@@ -1429,6 +1430,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         full_barrier(cb);
         if (!no_mv) D.reset = 1, D.why[1]++;   // no camera: the history cannot be moved along
     }
+    vk_overhaul_water_exec(ex, t, z, zv, masked ? e->mask_view : VK_NULL_HANDLE, D.cam_addr, jx, jy);
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only
@@ -1669,6 +1671,11 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
     // the scene ends earlier, and the volumetric fog's composite, a full-screen pass without depth into the light
     // target, would pass for the HUD's first
     if (D.fg && D.armed && D.ended && !D.bloom && bloom_start(ex, D.color.width)) D.bloom = 1;
+    if (D.armed && D.ended && !D.vfx_gi_done && bloom_start(ex, D.color.width) && vk_overhaul_want_vfx_gi()) {
+        D.vfx_gi_done = 1;
+        *j = (VkExecJob){.kind = VK_JOB_VFX_GI};
+        return 1;
+    }
     if (!track() || D.done) return 0;
     // The G-buffer: several colour targets with a D32F depth of at least DLAA_SCENE_MIN_W wide. Only the light target drawn after it
     // arms the frame; at night the game draws into the light target alone with the scene depth before the G-buffer too,
@@ -1889,6 +1896,13 @@ void vk_dlaa_exec(VkExec *ex, const VkExecJob *j) {
         target_now(&t), target_now(&D.color), target_now(&D.depth);
         if (D.ids_ok) target_now(&D.ids);
     }
+    if (j->kind == VK_JOB_VFX_GI) {
+        VkImageView pre_v = (D.last && D.last->out_view && D.last->ow == D.color.width && D.last->oh == D.color.height)
+                                ? D.last->out_view
+                                : VK_NULL_HANDLE;
+        vk_overhaul_vfx_gi_exec(ex, &D.color, &D.depth, pre_v);
+        return;
+    }
     if (j->kind == VK_JOB_DLSS_MASK) return mask_snapshot(ex, &t);
     if (!dl_active()) return fg_motion(ex);
     if (!t.tex) return evaluate(ex, NULL);
@@ -1963,7 +1977,7 @@ void vk_dlaa_frame(void) {
         if (fg != D.fg) rt_log("dlaa: the scene is %s for frame generation", fg ? "followed" : "no longer followed");
         D.on = on, D.fg = vk_dlaa_fg_on = fg, D.fsr = fsr;
         // either way the next DLAA frame starts a new history from an unjittered frame
-        D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
+        D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = D.vfx_gi_done = 0;
         D.fx_seen = D.fx_open = D.fx_bad = D.fx_comp = 0, D.fx_steady = 0;
         D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
         D.hold = 0;
@@ -1977,7 +1991,7 @@ void vk_dlaa_frame(void) {
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;   // jittered but not resolved: that frame shook
     else if (D.hold) D.hold--;
     if (!D.done) D.jit_ok = 0;
-    D.armed = D.done = D.jit_used = D.gbuf = D.ended = D.up = D.ids_ok = 0;
+    D.armed = D.done = D.jit_used = D.gbuf = D.ended = D.up = D.ids_ok = D.vfx_gi_done = 0;
     D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
     D.cam_addr = 0;
 }

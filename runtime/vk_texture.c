@@ -28,6 +28,7 @@
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "vk_exec.h"
+#include "vk_overhaul.h"
 #include "platform/platform.h"
 
 typedef struct {
@@ -412,7 +413,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     // contact shadows (vk_contact.c) darken the game's B10G11R11 scene colour in place from a compute shader
     if (f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && samples == 1 &&
-        (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && w >= 640 && vk_contact_strength())
+        (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && w >= 640 && (vk_contact_strength() || vk_overhaul_want_hook()))
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageCreateFlags flags = ds ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // format-reinterpreting views
     // Cube compatible only for cube targets: the replay makes cube views of nothing else (vk_exec_draw.c get_view checks
@@ -1556,7 +1557,7 @@ static int wb_wanted(const Tex *e) { return e->t.L.size <= wb_limit || e->run < 
 // A target is snapshotted only while it is being written back: one whose last write-back (wb_last) lies more than
 // EAGER_WINDOW timeline values behind the value being recorded gets none, and its first write-back takes the blocking
 // path. Only where the bytes come from changes, never what goes back to the game or when.
-enum { EAGER_OFF, EAGER_ON, EAGER_CHECK, EAGER_WINDOW = 64 };
+enum { EAGER_OFF, EAGER_ON, EAGER_CHECK, EAGER_WINDOW = 512 };
 static int wb_eager = -1;
 static Tex **eager_c;   // candidates for the value being recorded (tex_lock)
 static int neager_c, ceager_c;
@@ -1587,7 +1588,7 @@ static void wb_eager_init(void) {
 static void eager_candidate(Tex *e) {
     if (wb_eager < 0) wb_eager_init();
     if (wb_eager == EAGER_OFF || e->eager_cand || !e->gpu_fence) return;
-    if (!e->wb_last || e->gpu_fence > e->wb_last + EAGER_WINDOW) {   // not written back lately: no snapshot, free the old
+    if (e->t.L.size > 4096 && (!e->wb_last || e->gpu_fence > e->wb_last + EAGER_WINDOW)) {   // not written back lately: no snapshot, free the old
         eager_release(e);
         return;
     }
@@ -2625,6 +2626,27 @@ uint64_t vk_texture_oneshot(uint64_t lo, uint64_t hi) {
 // first, so where two descriptors share storage the newer render wins.
 void vk_texture_write_back(uint64_t addr, uint64_t size) {
     lock();
+    if (wb_eager > EAGER_OFF) {
+        uint64_t wait_val = 0, done = vk_sync_fence_done();
+        Tex **probe = malloc(sizeof *probe * (size_t)(nowned + 1));
+        if (probe) {
+            int pn = owned_dirty(addr, size, probe);
+            for (int i = 0; i < pn; i++) {
+                const Tex *e = probe[i];
+                if (eager_state(e) == EB_NOT_DONE && e->eager->value > done && e->eager->value > wait_val)
+                    wait_val = e->eager->value;
+            }
+            free(probe);
+        }
+        if (wait_val) {
+            unlock();
+            {
+                NVN_BLOCKING();
+                vk_sync_fence_wait(wait_val, UINT64_MAX);
+            }
+            lock();
+        }
+    }
     Tex **hit = malloc(sizeof *hit * (size_t)(nowned + 1));
     if (!hit) rt_fatal("vk: out of memory for a texture write-back");
     int n = owned_dirty(addr, size, hit), k = 0;   // owned[] cannot change while tex_lock is held
@@ -2761,6 +2783,8 @@ static void sampler_features(VkCtx *c) {
     sf.init = 1;
 }
 
+static float dlss_bias;
+
 static VkSampler make_sampler(VkCtx *c, const samp_par *d) {
     sampler_features(c);
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -2801,9 +2825,14 @@ static VkSampler make_sampler(VkCtx *c, const samp_par *d) {
     // The game's own wrap modes: a mirror-clamp one maps to MIRRORED_REPEAT where the device lacks mirror-clamp-to-edge.
     int tiled = (d->ws == NVN_WRAP_MODE_REPEAT || d->ws == NVN_WRAP_MODE_MIRRORED_REPEAT) &&
                 (d->wt == NVN_WRAP_MODE_REPEAT || d->wt == NVN_WRAP_MODE_MIRRORED_REPEAT);
-    if (sf.aniso > aniso && tiled && !d->cmp_mode && si.magFilter == VK_FILTER_LINEAR && si.minFilter == VK_FILTER_LINEAR &&
-        (mf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || mf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR))
-        aniso = sf.aniso;
+    if (tiled && !d->cmp_mode && si.magFilter == VK_FILTER_LINEAR && si.minFilter == VK_FILTER_LINEAR &&
+        (mf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || mf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR)) {
+        if (sf.aniso > aniso) aniso = sf.aniso;
+        if (dlss_bias == 0.0f) {
+            float ovh_bias = vk_overhaul_lod_bias();
+            if (ovh_bias != 0.0f) si.mipLodBias = fmaxf(-lim, fminf(lim, si.mipLodBias + ovh_bias));
+        }
+    }
     if (aniso > 1) {
         si.anisotropyEnable = VK_TRUE;
         si.maxAnisotropy = fminf(aniso, c->props.limits.maxSamplerAnisotropy);
@@ -2861,7 +2890,6 @@ void vk_sampler_register(int id, const samp_par *s) {
 
 // DLSS or FSR 3.1 upscaling (vk_sampler_dlss_bias): the scene's material textures, the filtered mipmapped ones that repeat, are
 // sampled for the output's resolution; clamped ones (post effects, LUTs, the UI) keep the game's bias.
-static float dlss_bias;
 
 static int dlss_biased(const samp_par *k) {
     int rep_s = k->ws == NVN_WRAP_MODE_REPEAT || k->ws == NVN_WRAP_MODE_MIRRORED_REPEAT;

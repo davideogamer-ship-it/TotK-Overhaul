@@ -35,6 +35,7 @@
 #include "contact_shadow_spv.h"
 #include "host.h"
 #include "vk_exec.h"
+#include "vk_overhaul.h"
 
 static struct {
     int read, tried, ok, strength, debug, logged;
@@ -45,6 +46,7 @@ static struct {
     VkSampler sampler;
     VkExecTarget scene, depth;         // the last G-buffer's scene colour and linear depth
     VkExecTarget sun;                  // this frame's half-resolution lighting target (is_lighting); no img: none seen
+    VkExecTarget gbuf0, gbuf1, gbuf3;  // Overhaul: color[0] (IDs/mat), color[1] (sRGB albedo), color[3] (normals/mat)
     int pending;                       // the composite into scene ran; the march waits for the next pass
     uint64_t c4;
 } C;
@@ -122,9 +124,10 @@ static int is_gbuffer(const VkExec *ex, const VkExecTarget **scene, const VkExec
 
 static void mem_barrier(VkCommandBuffer cb) {
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                           .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-                           .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &d);
@@ -134,7 +137,9 @@ static void mem_barrier(VkCommandBuffer cb) {
 static int is_lighting(const VkExec *ex) {
     const VkExecTarget *t = &ex->color[0];
     return C.scene.image && ex->pass_ncolor == 8 && t->image && t->img && !t->level &&
-           t->format == VK_FORMAT_R8G8B8A8_UNORM && ex->pass_w * 2 == C.scene.width && ex->pass_h * 2 == C.scene.height;
+           t->format == VK_FORMAT_R8G8B8A8_UNORM &&
+           abs((int)ex->pass_w * 2 - (int)C.scene.width) <= 2 &&
+           abs((int)ex->pass_h * 2 - (int)C.scene.height) <= 2;
 }
 
 // The lighting composite: the remembered scene colour as the only target, with a D16 depth of its size.
@@ -144,7 +149,7 @@ static int is_composite(const VkExec *ex) {
 }
 
 int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
-    if (!vk_contact_strength()) return 0;
+    if (!vk_contact_strength() && !vk_overhaul_want_hook()) return 0;
     if (pass) {
         const VkExecTarget *scene, *depth;
         // The camera block: c4 of the fragment stage, 0x940 bytes. The composite binds it only after its pass begins, so
@@ -152,8 +157,19 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
         const p_bind_buf *b = &ex->ubo[1][1];
         if (b->addr && b->size == 0x940) C.c4 = b->addr;
         if (is_gbuffer(ex, &scene, &depth)) {
+            vk_overhaul_log_gbuffer(ex);
             C.pending = 0;
             C.scene = *scene, C.depth = *depth, C.sun = (VkExecTarget){0};
+            C.gbuf0 = C.gbuf1 = C.gbuf3 = (VkExecTarget){0};
+            if (ex->pass_ncolor > 0 && ex->color[0].image && ex->color[0].img && !ex->color[0].level &&
+                ex->color[0].width == ex->pass_w && ex->color[0].height == ex->pass_h)
+                C.gbuf0 = ex->color[0];
+            if (ex->pass_ncolor > 1 && ex->color[1].image && ex->color[1].img && !ex->color[1].level &&
+                ex->color[1].width == ex->pass_w && ex->color[1].height == ex->pass_h)
+                C.gbuf1 = ex->color[1];
+            if (ex->pass_ncolor > 3 && ex->color[3].image && ex->color[3].img && !ex->color[3].level &&
+                ex->color[3].width == ex->pass_w && ex->color[3].height == ex->pass_h)
+                C.gbuf3 = ex->color[3];
             return 0;
         }
         if (is_lighting(ex)) {
@@ -173,28 +189,48 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
     if (!(ll > 1e-6f) || !(px > 0) || !(py > 0) || !(zfar > 1)) return 0;
     float w = (float)C.scene.width, h = (float)C.scene.height;
     *j = (VkExecJob){.scene = C.scene, .depth = C.depth, .sun = C.sun,
+                     .gbuf0 = C.gbuf0, .gbuf1 = C.gbuf1, .gbuf3 = C.gbuf3,
+                     .cam_addr = C.c4,
                      .pc = {px, py, zfar, (float)C.strength / 100.0f,
                             lx / ll, ly / ll, lz / ll, 0.6f,
                             w, h, 1.0f / w, 1.0f / h,
                             0, 0, 0, 0}};
+    const float *v0 = u + 0, *v1 = u + 4, *v2 = u + 8;
+    float rlen = sqrtf(v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]);
+    float ulen = sqrtf(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]);
+    float blen = sqrtf(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]);
+    if (rlen > 0.5f && rlen < 2.0f && ulen > 0.5f && ulen < 2.0f && blen > 0.5f && blen < 2.0f &&
+        isfinite(v0[3]) && isfinite(v1[3]) && isfinite(v2[3])) {
+        j->cam_basis[0] = v0[0] / rlen; j->cam_basis[1] = v0[1] / rlen; j->cam_basis[2] = v0[2] / rlen; j->cam_basis[3] = 0.0f;
+        j->cam_basis[4] = v1[0] / ulen; j->cam_basis[5] = v1[1] / ulen; j->cam_basis[6] = v1[2] / ulen; j->cam_basis[7] = 0.0f;
+        j->cam_basis[8] = v2[0] / blen; j->cam_basis[9] = v2[1] / blen; j->cam_basis[10] = v2[2] / blen; j->cam_basis[11] = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            double pk = -((double)v0[k] * (double)v0[3] + (double)v1[k] * (double)v1[3] + (double)v2[k] * (double)v2[3]);
+            j->cam_basis[12 + k] = (float)pk;
+        }
+        j->cam_basis[15] = 1.0f;
+        memcpy(j->cam_vp, u + 12, 16 * sizeof(float));
+        memcpy(j->cam_zproj, u + 36, 8 * sizeof(float));
+    }
     return 1;
 }
 
 void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
-    if (!C.tried) init(vk_ctx());
-    if (!C.ok) return;
+    int do_contact = vk_contact_strength() > 0;
+    if (do_contact) {
+        if (!C.tried) init(vk_ctx());
+        do_contact = C.ok;
+    }
+    vk_exec_barrier(ex);
+    if (do_contact) {
     VkImageView in = vk_exec_target_view(j->depth.img, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
                                          0, 0, 1, 0);
     VkImageView out = vk_exec_target_view(j->scene.img, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_VIEW_TYPE_2D,
                                           VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
-    if (!in || !out) return;
+    if (in && out) {
     VkImageView sun = j->sun.img ? vk_exec_target_view(j->sun.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D,
                                                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0)
                                  : VK_NULL_HANDLE;
-    // A full barrier that also takes the images in the feedback layout back to GENERAL (vk_exec.c barrier_to): the
-    // G-buffer's linear depth and scene colour are such images once a draw sampled them in their own pass, and the march
-    // binds them in GENERAL. A memory barrier alone left them in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.
-    vk_exec_barrier(ex);
     VkCommandBuffer cb = ex->cb;
     float pcv[16];
     memcpy(pcv, j->pc, sizeof pcv);
@@ -220,9 +256,25 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     vkCmdPushConstants(cb, C.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
     vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
     vk_texture_storage_written(j->scene.img);   // the march wrote the scene colour: a fence write-back snapshot made before is stale
-    mem_barrier(cb);   // and what follows sees the darkened colour
-    ex->recorded += 6;
-    vk_exec_draw_new_cb(ex);   // the game's bound compute pipeline and descriptors were replaced: bind them again
+    VkOverhaulCfg ovh_c;
+    vk_overhaul_get_cfg(&ovh_c);
+    if (ovh_c.enabled) {
+        VkMemoryBarrier2 mb_c = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                 .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                 .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                 .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                 .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        VkDependencyInfo dc = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_c};
+        vkCmdPipelineBarrier2(cb, &dc);
+        ex->recorded += 6;
+    } else {
+        mem_barrier(cb);   // and what follows sees the darkened colour
+        ex->recorded += 6;
+        vk_exec_draw_new_cb(ex);   // the game's bound compute pipeline and descriptors were replaced: bind them again
+    }
+    }
+    }
+    vk_overhaul_exec(ex, j);
 }
 
 // The sequential replay's hooks; a chunk leaves the marches to the scan.
@@ -237,6 +289,7 @@ void vk_contact_flush(VkExec *ex) {
 }
 
 void vk_contact_release(void) {
+    vk_overhaul_release();
     VkCtx *c = vk_ctx();
     if (!c || !C.tried) return;
     if (C.pipe) vkDestroyPipeline(c->device, C.pipe, NULL);

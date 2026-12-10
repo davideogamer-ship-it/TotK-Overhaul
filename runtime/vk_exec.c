@@ -1147,7 +1147,13 @@ static void run_job(VkExec *ex) {
         // their images now. A lighting target without one leaves the march darkening every pixel.
         const VkTexImage *si = vk_texture_get(j.scene.tex), *di = vk_texture_get(j.depth.tex);
         const VkTexImage *ui = j.sun.img ? vk_texture_get(j.sun.tex) : NULL;
+        const VkTexImage *g0 = j.gbuf0.tex ? vk_texture_get(j.gbuf0.tex) : NULL;
+        const VkTexImage *g1 = j.gbuf1.tex ? vk_texture_get(j.gbuf1.tex) : NULL;
+        const VkTexImage *g3 = j.gbuf3.tex ? vk_texture_get(j.gbuf3.tex) : NULL;
         j.sun.img = ui, j.sun.image = ui ? ui->image : VK_NULL_HANDLE;
+        j.gbuf0.img = g0, j.gbuf0.image = g0 ? g0->image : VK_NULL_HANDLE;
+        j.gbuf1.img = g1, j.gbuf1.image = g1 ? g1->image : VK_NULL_HANDLE;
+        j.gbuf3.img = g3, j.gbuf3.image = g3 ? g3->image : VK_NULL_HANDLE;
         if (si && di) {
             j.scene.img = si, j.scene.image = si->image, j.depth.img = di, j.depth.image = di->image;
             vk_contact_exec(ex, &j);

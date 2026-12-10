@@ -60,6 +60,7 @@ extern const int rt_game_version;
 extern const char rt_port_version[];
 void cheats_frame(uint64_t frame);   // cheats.c
 bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into the rebuild
+void tab_overhaul(float scale);      // ui/overhaul_tab.cpp
 // audren.h pulls in cpu.h through host.h: the one call the Sound tab needs from it, as declared there.
 enum { AUDIO_DEVICE_NAME_MAX = 256 };
 int audio_output_devices(char (*names)[AUDIO_DEVICE_NAME_MAX], int max);
@@ -393,7 +394,7 @@ extern "C" void menu_vk_release(void) {
 // TOTK_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (TOTK_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. totk.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_MENU, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
+enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_MENU, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_OVERHAUL, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -844,8 +845,10 @@ static void tab_screen(float scale) {
     if (!strcmp(engine, "fsr3") || !strcmp(engine, "fsr4"))   // FSR's own sharpening (vk_dlaa.c fsr_evaluate)
         opt_slider("TOTK_FSR_SHARPNESS", UI_MENU_FSR_SHARPNESS, 0, 100, UI_MENU_FSR_SHARPNESS_DESC, 5, "%.0f %%");
     if (!strcmp(engine, "dlss")) {   // DLSS's model, its characters' mask and its other switches (FSR has none)
-        static const UiTextId preset[] = {UI_MENU_DLSS_PRESET_DEFAULT, UI_MENU_DLSS_PRESET_K, UI_MENU_DLSS_PRESET_J};
-        opt_choice("TOTK_DLSS_PRESET", UI_MENU_DLSS_PRESET, preset, 3, UI_MENU_DLSS_PRESET_DESC);
+        static const char *const preset_vals[] = {"default", "k", "j", "m", "l"};
+        const char *preset_names[] = {menu_text(UI_MENU_DLSS_PRESET_DEFAULT), menu_text(UI_MENU_DLSS_PRESET_K),
+                                      menu_text(UI_MENU_DLSS_PRESET_J), "Preset M (DLSS 4.5)", "Preset L (DLSS 4.5)"};
+        opt_choice_list("TOTK_DLSS_PRESET", UI_MENU_DLSS_PRESET, preset_vals, preset_names, 5, UI_MENU_DLSS_PRESET_DESC);
         static const UiTextId chars[] = {UI_MENU_DLSS_CHARS_OFF, UI_MENU_DLSS_CHARS_LIGHT, UI_MENU_DLSS_CHARS_MEDIUM,
                                          UI_MENU_DLSS_CHARS_FULL};
         opt_choice("TOTK_DLSS_CHAR_MASK", UI_MENU_DLSS_CHARS, chars, 4, UI_MENU_DLSS_CHARS_DESC);
@@ -1384,7 +1387,8 @@ static void tab_advanced(float scale) {
 
 static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_SOUND,
                                               UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO, UI_MENU_TAB_MENU,
-                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS};
+                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS,
+                                              UI_MENU_TAB_SCREEN};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -1567,7 +1571,8 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
         for (int k = 0; k < TAB_COUNT; k++) {
             char label[128];
-            snprintf(label, sizeof label, "  %s  ###tab%d", menu_text(kTabNames[k]), k);   // the id stays per language
+            const char *tname = (k == TAB_OVERHAUL) ? "Overhaul" : menu_text(kTabNames[k]);
+            snprintf(label, sizeof label, "  %s  ###tab%d", tname, k);   // the id stays per language
             if (!ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0)) continue;
             g_tab = k;
             if (g_focus_page == k) {
@@ -1595,6 +1600,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
                 restart_confirm();
                 break;
             case TAB_ADVANCED: tab_advanced(scale); break;
+            case TAB_OVERHAUL: tab_overhaul(scale); break;
             }
             ImGui::EndTabItem();
         }

@@ -1,0 +1,127 @@
+#version 450
+// Clean-room MIT Half-Resolution Spatial-Temporal SSSR Denoiser
+// 3x3 depth-aware spatial pre-filter + Reinhard luminance-space variance clamping using prev_vp reprojection
+// and color[0].g character disocclusion rejection.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D ssr_raw;
+layout(binding = 1) uniform sampler2D ssr_hist_in;
+layout(binding = 2, rgba16f) uniform writeonly image2D ssr_hist_out;
+layout(binding = 3) uniform sampler2D lin_depth;
+layout(binding = 4) uniform sampler2D gbuf0;
+layout(binding = 5, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;       // bit3 = hist_valid
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+} gi_ubo;
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
+    vec4 full;  // x: full_w, y: full_h, z: 0, w: 0
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+vec3 to_reinhard(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / (1.0 + max(l, 0.0));
+}
+
+vec3 from_reinhard(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / max(1.0 - l, 0.05);
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 max_px = ivec2(pc.size.xy) - 1;
+    if (px.x > max_px.x || px.y > max_px.y) return;
+
+    ivec2 full_max = ivec2(pc.full.xy) - 1;
+    ivec2 fpx = clamp(px * 2, ivec2(0), full_max);
+    float d0 = texelFetch(lin_depth, fpx, 0).x;
+    float z = gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+    if (d0 <= 0.0 || d0 >= 0.995) {
+        imageStore(ssr_hist_out, px, vec4(0.0));
+        return;
+    }
+
+    // Fast early-out: check center pixel first; only probe 4-cross neighbors if center is empty
+    float c_a = texelFetch(ssr_raw, px, 0).a;
+    if (c_a < 0.001) {
+        if (texelFetch(ssr_raw, clamp(px + ivec2(1, 0), ivec2(0), max_px), 0).a < 0.001 &&
+            texelFetch(ssr_raw, clamp(px - ivec2(1, 0), ivec2(0), max_px), 0).a < 0.001 &&
+            texelFetch(ssr_raw, clamp(px + ivec2(0, 1), ivec2(0), max_px), 0).a < 0.001 &&
+            texelFetch(ssr_raw, clamp(px - ivec2(0, 1), ivec2(0), max_px), 0).a < 0.001) {
+            imageStore(ssr_hist_out, px, vec4(0.0));
+            return;
+        }
+    }
+
+    // 3x3 depth-weighted spatial filter in Reinhard luminance space + variance bounds
+    float z_tol = max(0.08, z * 0.04);
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    float conf_sum = 0.0;
+    float wsum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), max_px);
+            ivec2 qf = clamp(q * 2, ivec2(0), full_max);
+            float qz = gi_ubo.proj_info.w + texelFetch(lin_depth, qf, 0).x * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+            float dz = abs(qz - z) / z_tol;
+            float w = exp(-dz * dz * 2.0) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
+            vec4 s = texelFetch(ssr_raw, q, 0);
+            vec3 r = to_reinhard(max(s.rgb, vec3(0.0)));
+            m1 += r * w;
+            m2 += (r * r) * w;
+            conf_sum += s.a * w;
+            wsum += w;
+        }
+    }
+    m1 /= max(wsum, 1e-5);
+    m2 /= max(wsum, 1e-5);
+    float conf = conf_sum / max(wsum, 1e-5);
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+    vec3 out_r = m1;
+    bool hist_ok = ((gi_ubo.meta.w & 8u) != 0u) && (gi_ubo.meta.y != 0u);
+    bool is_char = ((gi_ubo.meta.w & 1u) != 0u) && (texelFetch(gbuf0, fpx, 0).g > 0.251);
+
+    if (hist_ok && !is_char) {
+        vec2 uv = (vec2(fpx) + 0.5) / pc.full.xy;
+        vec3 p = view_pos(uv, z);
+        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+        vec4 wp = vec4(wPos, 1.0);
+        vec4 clip = vec4(dot(gi_ubo.prev_vp[0], wp), dot(gi_ubo.prev_vp[1], wp),
+                         dot(gi_ubo.prev_vp[2], wp), dot(gi_ubo.prev_vp[3], wp));
+        if (clip.w > 1e-5) {
+            vec2 ndc = clip.xy / clip.w;
+            vec2 puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (puv.x > 0.002 && puv.x < 0.998 && puv.y > 0.002 && puv.y < 0.998) {
+                vec4 h = textureLod(ssr_hist_in, puv, 0.0);
+                vec3 hr = to_reinhard(max(h.rgb, vec3(0.0)));
+                vec3 lo = max(m1 - sigma * 1.25, vec3(0.0));
+                vec3 hi = m1 + sigma * 1.25;
+                hr = clamp(hr, lo, hi);
+                out_r = mix(hr, m1, 0.16);
+                conf = mix(h.a, conf, 0.20);
+            }
+        }
+    }
+
+    imageStore(ssr_hist_out, px, vec4(max(from_reinhard(out_r), vec3(0.0)), conf));
+}

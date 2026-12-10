@@ -1,0 +1,201 @@
+#version 450
+// Clean-room MIT World-Space Spatial Hash GI Radiance Cache Injection (524k cells = 8 MiB L2-resident)
+// Phase 5 upgrades: 3-tier distance-adaptive LOD voxel cascades (0.35m / 0.70m / 1.40m), dynamic character
+// exclusion via color[0].g, same-frame write deduplication, 1200-frame (~18-20s) TTL, and emissive-preserving EMA.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D scene_in;   // Linear HDR scene color (B10G11R11)
+layout(binding = 1) uniform sampler2D lin_depth;  // R32F linear depth (view_dist / far)
+layout(binding = 2, std430) buffer GiHashGrid {
+    uvec4 cells[]; // .x = checksum|1, .y = packHalf2x16(rad.rg), .z = packHalf2x16(rad.b, conf), .w = lastFrame
+} gi;
+layout(binding = 3, std140) uniform GiCam {
+    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
+    vec4 cam_up;      // xyz = up,    w = gi_strength
+    vec4 cam_back;    // xyz = back,  w = 0.0
+    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
+    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
+    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags (bit0=g0, bit1=g3, bit2=probe, bit3=hist_ok)
+    vec4 prev_vp[4];
+    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
+    vec4 proj_z;      // c4 row 9
+    vec4 proj_w;      // c4 row 10
+    vec4 p5_extra;    // x = water_strength, y = debug_view, zw = 0
+} gi_ubo;
+layout(binding = 4) uniform sampler2D gbuf3;      // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
+layout(binding = 5) uniform sampler2D gbuf0;      // color[0] RGBA8_UNORM (.g = object class ID)
+
+layout(push_constant) uniform Params {
+    vec4 dims;   // x: grid_w, y: grid_h, z: full_w, w: full_h
+    vec4 pad1;
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+const uint GI_BUCKET_MASK = 524284u; // 4-slot 64-byte L2 cache-line aligned (131,072 buckets x 4 slots = 8 MiB)
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
+float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint HashCell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = PcgHash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                      (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = PcgHash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint NormalFaceBucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+float lin_to_z(float d) {
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+vec3 pos_at(ivec2 q, ivec2 maxFull) {
+    q = clamp(q, ivec2(0), maxFull);
+    vec2 uv = (vec2(q) + 0.5) / pc.dims.zw;
+    float z = lin_to_z(texelFetch(lin_depth, q, 0).x);
+    return view_pos(uv, z);
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.dims.x) || gid.y >= int(pc.dims.y)) return;
+    if (gi_ubo.meta.y == 0u) return;
+
+    uint frame = gi_ubo.meta.x;
+    ivec2 jit = ivec2(int((frame * 3u) & 3u), int((((frame >> 2u) * 3u) + ((frame & 3u) * 2u)) & 3u));
+    ivec2 maxFull = ivec2(pc.dims.zw) - 1;
+    ivec2 xy = clamp(gid * 4 + jit, ivec2(0), maxFull);
+
+    // Exclude Link (253) and held items (160) while allowing interactive golden trees/bushes (125) into the GI cache
+    if ((gi_ubo.meta.w & 1u) != 0u && texelFetch(gbuf0, xy, 0).g > 0.60) return;
+
+    float d0 = texelFetch(lin_depth, xy, 0).x;
+    float z = lin_to_z(d0);
+    if (z < 0.25 || z > 72.0 || d0 >= 0.99) return;
+
+    vec2 uv = (vec2(xy) + 0.5) / pc.dims.zw;
+    vec3 p = view_pos(uv, z);
+
+    vec3 n;
+    bool have_g3 = ((gi_ubo.meta.w & 2u) != 0u);
+    vec4 g3 = have_g3 ? texelFetch(gbuf3, xy, 0) : vec4(0.0);
+    if (have_g3 && (g3.r + g3.g + g3.b > 1e-4)) {
+        n = decode_totk_normal(g3);
+    } else {
+        vec3 pl = pos_at(xy - ivec2(1, 0), maxFull);
+        vec3 pr = pos_at(xy + ivec2(1, 0), maxFull);
+        vec3 pd = pos_at(xy - ivec2(0, 1), maxFull);
+        vec3 pu = pos_at(xy + ivec2(0, 1), maxFull);
+        vec3 dx = (abs(pr.z - p.z) < abs(p.z - pl.z)) ? (pr - p) : (p - pl);
+        vec3 dy = (abs(pu.z - p.z) < abs(p.z - pd.z)) ? (pu - p) : (p - pd);
+        n = cross(dx, dy);
+        float l2 = dot(n, n);
+        if (l2 < 1e-12) return;
+        n *= inversesqrt(l2);
+        if (dot(n, p) > 0.0) n = -n;
+    }
+
+    vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+    vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+
+    // Preserve vibrant emissives (Zonai rings, torches, Brightblooms) with gentle HDR roll-off (< 3.6)
+    vec3 lin = max(texelFetch(scene_in, xy, 0).rgb, vec3(0.0));
+    float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    lin = lin / (1.0 + luma * 0.28);
+    float lum_in = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+
+    uint lod = gi_lod_for_dist(z);
+    float cellSize = gi_cell_size(lod);
+    ivec3 cellCoord = ivec3(floor(wPos / cellSize));
+    uint face = NormalFaceBucket(nW);
+    uint checksum;
+    uint baseIdx = HashCell(cellCoord, face, lod, checksum);
+    uint stamp_opaque = frame * 2u;
+    uint oldestSlot = 0u;
+    uint oldestFrame = 0xFFFFFFFFu;
+    uint oldestKey = 0u;
+
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uint idx = baseIdx + slot;
+        uint curKey = gi.cells[idx].x;
+        uint lastStamp = gi.cells[idx].w;
+        uint slotFrame = lastStamp >> 1u;
+        bool was_vfx = ((lastStamp & 1u) != 0u);
+        uint ttl = was_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+        bool stale = (curKey != 0u) && (frame > slotFrame + ttl);
+
+        if (curKey == 0u || stale) {
+            uint prev = atomicCompSwap(gi.cells[idx].x, curKey, checksum);
+            if (prev == curKey) {
+                gi.cells[idx].y = packHalf2x16(lin.rg);
+                gi.cells[idx].z = packHalf2x16(vec2(lin.b, 0.30));
+                gi.cells[idx].w = stamp_opaque;
+                return;
+            }
+            curKey = prev;
+        }
+
+        if (curKey == checksum) {
+            // Race-free same-frame dedup: skips redundant RMW and never overwrites same-frame VFX
+            if (slotFrame == frame) return;
+            if (atomicMax(gi.cells[idx].w, stamp_opaque) >= stamp_opaque) return;
+            vec2 oldRG = unpackHalf2x16(gi.cells[idx].y);
+            vec2 oldBW = unpackHalf2x16(gi.cells[idx].z);
+            vec3 oldRad = vec3(oldRG, oldBW.x);
+            float lum_old = dot(oldRad, vec3(0.2126, 0.7152, 0.0722));
+            float conf = min(oldBW.y + 0.14, 1.0);
+            // Rapidly clear old VFX footprints when opaque ground overwrites them (prevents Construct beam trails!)
+            float alpha = was_vfx ? 0.55 : ((lum_in > lum_old * 1.35) ? 0.40 : ((oldBW.y < 0.40) ? 0.28 : 0.08));
+            vec3 blended = mix(oldRad, lin, alpha);
+            gi.cells[idx].y = packHalf2x16(blended.rg);
+            gi.cells[idx].z = packHalf2x16(vec2(blended.b, conf));
+            return;
+        }
+
+        if (slotFrame < oldestFrame) {
+            oldestFrame = slotFrame;
+            oldestSlot = slot;
+            oldestKey = curKey;
+        }
+    }
+
+    // Lock-free LRU eviction when all 4 slots are full (faster 60-frame priority eviction for bright light sources)
+    uint evictAge = (lum_in > 0.80) ? 60u : 180u;
+    if (frame > oldestFrame + evictAge) {
+        uint idx = baseIdx + oldestSlot;
+        if (atomicCompSwap(gi.cells[idx].x, oldestKey, checksum) == oldestKey) {
+            gi.cells[idx].y = packHalf2x16(lin.rg);
+            gi.cells[idx].z = packHalf2x16(vec2(lin.b, 0.30));
+            gi.cells[idx].w = stamp_opaque;
+        }
+    }
+}

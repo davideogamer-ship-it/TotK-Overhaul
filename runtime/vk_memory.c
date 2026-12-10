@@ -743,6 +743,14 @@ void vk_mem_host_probe(void) {
 // mirror refusal, released textures, the headroom block) react to a system short of memory too.
 static void host_cap(uint64_t used, uint64_t *budget) {
     uint64_t room = vk_mem_host_room();
+    if (host_backed == HB_COMMIT) {
+        uint64_t commit, phys;
+        plat_mem_room(&commit, &phys);
+        if (phys != UINT64_MAX && phys > (4ull << 30)) {
+            uint64_t phys_room = phys > room_reserve ? phys - room_reserve : 0;
+            if (phys_room > room) room = phys_room;
+        }
+    }
     if (room == UINT64_MAX || used + room >= *budget) return;
     *budget = used + room ? used + room : 1;
     static volatile int32_t logged;
@@ -1419,8 +1427,8 @@ void vk_mem_shadow_fence(void) {
 // request, about 27 s old, once the ring came round. In the Depths the zeros put Link in gloom where there is none. So
 // a range with a pending write that is not known waits for the guard here. Known: the game invalidated this very
 // range within the last SREAD_AGE fence values (about 30 frames), when it held a result or was waited for.
-#define SREAD_N 64
-#define SREAD_AGE 64
+#define SREAD_N 128
+#define SREAD_AGE 96
 typedef struct { uint64_t addr, size, at; } SRead;
 static SRead sread[SREAD_N];                  // shadow_lock: the ranges the game invalidated last, with the value issued then
 static uint64_t s_read_waits, s_read_ticks;   // shadow_lock: since the last log
@@ -1511,7 +1519,13 @@ void vk_mem_shadow_read(uint64_t addr, uint64_t size) {
     }
     int known = e->addr == addr && e->size == size && e->at + SREAD_AGE >= now, pending = 0;
     for (int i = 0; i < nspend && !pending; i++) pending = spend[i].lo < addr + size && spend[i].hi > addr;
-    uint64_t g = nvn_sync_ahead_guard(), wait = pending && !known && g > vk_sync_fence_done() ? g : 0;
+    uint64_t g = nvn_sync_ahead_guard(), done = vk_sync_fence_done(), wait = 0;
+    if (pending && !known && g > done) {
+        plat_mutex_lock(&aw_lock);
+        aw_prune(done);
+        wait = aw_writer(addr, addr + size, done, g + 1);
+        plat_mutex_unlock(&aw_lock);
+    }
     // A pending write of a value the game was not told is done, in a range not known: the game reads ahead of its own
     // wait and the range stays unknown.
     if (known || !pending || wait) *e = (SRead){addr, size, now};
@@ -1652,7 +1666,7 @@ int vk_mem_shadow_deferred(void) { return ndq; }
 // have written those shadow bytes since.
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
     if (vk_ahead_on) vk_ahead_gpu_write(addr, size, AHW_WRITE, 0);
-    if (vk_ahead_g.lag && size) {
+    if ((vk_ahead_g.lag || (shadow_on && nvn_sync_ahead_on())) && size) {
         uint64_t f = vk_exec_recording_fence();
         aw_add(addr, addr + size, f ? f : vk_sync_issued() + 1);
     }

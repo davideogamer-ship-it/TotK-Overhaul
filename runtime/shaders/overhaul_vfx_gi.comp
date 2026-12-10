@@ -1,0 +1,236 @@
+#version 450
+// Clean-room MIT Quarter-Res Post-Particles Pure-VFX Delta Extraction + World-Space GI Injection (overhaul_vfx_gi.comp)
+// Diffs post-particle scene_final against DLAA's untouched pre-particle output (pre_vfx) at 1/4x1/4 (~0.04 ms)
+// to isolate Construct red beams, fire flames, lasers, magic, and explosions with zero false positives on sunlit world.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D scene_final;
+layout(binding = 1) uniform sampler2D pre_vfx;
+layout(binding = 2) uniform sampler2D d32_depth;
+layout(binding = 3) uniform sampler2D gbuf0;
+layout(binding = 4, rgba16f) uniform writeonly image2D vfx_out; // rgb = isolated VFX radiance, a = depth (0 = sky-floating)
+layout(binding = 5, std430) buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+layout(binding = 6, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+} gi_ubo;
+layout(binding = 7, std430) buffer VfxFlag {
+    uvec4 flag; // .x = 1u if any active VFX pixel was found this frame
+} vfx_flag;
+
+layout(push_constant) uniform Params {
+    vec4 dims;  // x: vfx_w, y: vfx_h, z: full_w, w: full_h
+    vec4 opt;   // x: has_pre_vfx (0 or 1), y: inject_gi (0 or 1), zw: 0
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+const uint GI_BUCKET_MASK = 524284u; // 4-slot 64-byte L2 cache-line aligned (131,072 buckets x 4 slots = 8 MiB)
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
+float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint HashCell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = PcgHash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                      (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = PcgHash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+float linearize_d32(float d) {
+    float z_ndc = d * 2.0 - 1.0;
+    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
+    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
+    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
+    return clamp(z, 0.05, gi_ubo.proj_info.z);
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+void inject_face(ivec3 cc, uint face, uint lod, vec3 rad, uint frame) {
+    uint checksum;
+    uint baseIdx = HashCell(cc, face, lod, checksum);
+    uint stamp_vfx = frame * 2u + 1u;
+    uint oldestSlot = 0u;
+    uint oldestFrame = 0xFFFFFFFFu;
+    uint oldestKey = 0u;
+
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uint idx = baseIdx + slot;
+        uint curKey = gi.cells[idx].x;
+        uint lastStamp = gi.cells[idx].w;
+        uint slotFrame = lastStamp >> 1u;
+        uint ttl = ((lastStamp & 1u) != 0u) ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+        bool stale = (curKey != 0u) && (frame > slotFrame + ttl);
+        if (curKey == 0u || stale) {
+            uint prev = atomicCompSwap(gi.cells[idx].x, curKey, checksum);
+            if (prev == curKey) {
+                gi.cells[idx].y = packHalf2x16(rad.rg);
+                gi.cells[idx].z = packHalf2x16(vec2(rad.b, 0.48));
+                gi.cells[idx].w = stamp_vfx;
+                return;
+            }
+            curKey = prev;
+        }
+        if (curKey == checksum) {
+            // Race-free same-frame VFX dedup: overrides opaque in same frame, collapses 50 explosion pixels to 1 L2 write
+            if (lastStamp == stamp_vfx) return;
+            if (atomicExchange(gi.cells[idx].w, stamp_vfx) == stamp_vfx) return;
+            vec2 oldRG = unpackHalf2x16(gi.cells[idx].y);
+            vec2 oldBW = unpackHalf2x16(gi.cells[idx].z);
+            vec3 oldRad = vec3(oldRG, oldBW.x);
+            vec3 blended = mix(oldRad, rad, 0.45);
+            gi.cells[idx].y = packHalf2x16(blended.rg);
+            gi.cells[idx].z = packHalf2x16(vec2(blended.b, min(oldBW.y + 0.22, 1.0)));
+            return;
+        }
+        if (slotFrame < oldestFrame) {
+            oldestFrame = slotFrame;
+            oldestSlot = slot;
+            oldestKey = curKey;
+        }
+    }
+    // Lock-free LRU eviction for high-priority VFX emitters when all 4 slots are full
+    if (frame > oldestFrame + 60u) {
+        uint idx = baseIdx + oldestSlot;
+        if (atomicCompSwap(gi.cells[idx].x, oldestKey, checksum) == oldestKey) {
+            gi.cells[idx].y = packHalf2x16(rad.rg);
+            gi.cells[idx].z = packHalf2x16(vec2(rad.b, 0.45));
+            gi.cells[idx].w = stamp_vfx;
+        }
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.dims.x) || gid.y >= int(pc.dims.y)) return;
+
+    ivec2 maxFull = ivec2(pc.dims.zw) - 1;
+    ivec2 base = gid * 2;
+    bool has_pre = (pc.opt.x > 0.5);
+
+    const ivec2 taps[2] = ivec2[2](ivec2(0, 0), ivec2(1, 1));
+    vec3 best_vfx = vec3(0.0);
+    float best_luma = 0.0;
+    ivec2 best_xy = clamp(base, ivec2(0), maxFull);
+    bool best_is_held = false;
+    bool have_g0 = ((gi_ubo.meta.w & 1u) != 0u);
+
+    for (int i = 0; i < 2; i++) {
+        ivec2 xy = clamp(base + taps[i], ivec2(0), maxFull);
+        vec3 sc = max(texelFetch(scene_final, xy, 0).rgb, vec3(0.0));
+        float g0 = have_g0 ? texelFetch(gbuf0, xy, 0).g : 0.0;
+        vec3 cand = vec3(0.0);
+        bool cand_is_held = false;
+        if (has_pre) {
+            vec3 pr = max(texelFetch(pre_vfx, xy, 0).rgb, vec3(0.0));
+            vec3 diff = max(sc - pr, vec3(0.0));
+            float dl = dot(diff, vec3(0.2126, 0.7152, 0.0722));
+            float dmax = max(diff.r, max(diff.g, diff.b));
+            float dmin = min(diff.r, min(diff.g, diff.b));
+            float dchroma = dmax - dmin;
+            float pr_l = dot(pr, vec3(0.2126, 0.7152, 0.0722));
+            // Require real chromatic emission so white sun-glare, sky flares, water splashes & faint dust motes stay out
+            if (dl > 0.45 && dchroma > 0.24 && dchroma > dmax * 0.28 && !(pr_l > 4.0 && dchroma < 0.45)) {
+                cand = diff;
+            }
+        } else {
+            // Fallback when DLAA pre_vfx is unavailable: strict chromatic emissive filter
+            if (g0 <= 0.60) {
+                float cl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+                float cmax = max(sc.r, max(sc.g, sc.b));
+                float cmin = min(sc.r, min(sc.g, sc.b));
+                float chroma = cmax - cmin;
+                if ((cmax > 2.4 && chroma > cmax * 0.55) || (cl > 3.5 && chroma > 0.60)) {
+                    cand = sc;
+                }
+            }
+        }
+        // Particle-free opaque glowing held items (160 band: fused gems, Star Fragments, Zonai lights)
+        // Seed single-frame vfx_out for same-frame local scatter & reflections ONLY (strictly isolated from GI cache!)
+        if (cand.r + cand.g + cand.b <= 1e-4 && have_g0 && g0 > 0.58 && g0 < 0.85) {
+            float cl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+            float cmax = max(sc.r, max(sc.g, sc.b));
+            float cmin = min(sc.r, min(sc.g, sc.b));
+            float chroma = cmax - cmin;
+            if ((cmax > 1.95 && chroma > cmax * 0.45) || (cl > 2.8 && chroma > 0.35)) {
+                cand = sc * 0.85;
+                cand_is_held = true;
+            }
+        }
+        float cl = dot(cand, vec3(0.2126, 0.7152, 0.0722));
+        if (cl > best_luma) {
+            best_luma = cl;
+            best_vfx = cand;
+            best_xy = xy;
+            best_is_held = cand_is_held;
+        }
+    }
+
+    if (best_luma <= 0.14) {
+        imageStore(vfx_out, gid, vec4(0.0));
+        return;
+    }
+
+    // Soft HDR roll-off (< 3.6) to prevent fp16 overflow or explosion fireflies
+    vec3 rad = best_vfx / (1.0 + best_luma * 0.28);
+
+    // Smart depth: if a beam/fireball floats over sky, probe +-24 px cross to inherit emitter depth;
+    // discard depthless sky glare/flares completely so they never create vertical pillars in water!
+    float far_z = gi_ubo.proj_info.z;
+    float z = linearize_d32(texelFetch(d32_depth, best_xy, 0).x);
+    if (z >= far_z * 0.94) {
+        float z_near = far_z;
+        const ivec2 offs[4] = ivec2[4](ivec2(-24, 0), ivec2(24, 0), ivec2(0, -24), ivec2(0, 24));
+        for (int k = 0; k < 4; k++) {
+            float zn = linearize_d32(texelFetch(d32_depth, clamp(best_xy + offs[k], ivec2(0), maxFull), 0).x);
+            if (zn < z_near) z_near = zn;
+        }
+        if (z_near >= far_z * 0.94) {
+            imageStore(vfx_out, gid, vec4(0.0));
+            return;
+        }
+        z = z_near;
+    }
+
+    vfx_flag.flag.x = 1u;
+    imageStore(vfx_out, gid, vec4(rad, z));
+
+    // Inject into 8 MiB World-Space GI Cache on 1/2 checkerboard (strictly excluding held items & Link!)
+    if (!best_is_held && pc.opt.y > 0.5 && gi_ubo.meta.y != 0u && z > 0.25 && z < 60.0 &&
+        (((gid.x ^ gid.y) & 1) == int(gi_ubo.meta.x & 1u))) {
+        if (have_g0 && texelFetch(gbuf0, best_xy, 0).g > 0.60) return;
+        vec2 uv = (vec2(best_xy) + 0.5) / pc.dims.zw;
+        vec3 p = view_pos(uv, z);
+        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+        uint lod = gi_lod_for_dist(z);
+        ivec3 cc = ivec3(floor(wPos / gi_cell_size(lod)));
+        uint frame = gi_ubo.meta.x;
+        for (uint f = 0u; f < 6u; ++f) {
+            inject_face(cc, f, lod, rad, frame);
+        }
+    }
+}

@@ -1,0 +1,288 @@
+#version 450
+// Clean-room MIT Half-Resolution G-Buffer Stochastic SSR (SSSR) with Zero-Division (uv, 1/Z) Raymarch
+// + 8 MiB World-Space GI Cache Ray-Miss Fallback + Optional OoT Switch 2 wet_mask Roughness Polish.
+// Dispatched concurrently with XeGTAO + VolFog behind a single Sync2 compute barrier.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D lin_depth;
+layout(binding = 1) uniform sampler2D scene_in;
+layout(binding = 2) uniform sampler2D gbuf3;
+layout(binding = 3) uniform sampler2D gbuf0;
+layout(binding = 4, rgba16f) uniform writeonly image2D ssr_out;
+layout(binding = 5, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+layout(binding = 6, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+} gi_ubo;
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
+    vec4 full;  // x: full_w, y: full_h, z: frame_phase, w: 0
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+const uint GI_BUCKET_MASK = 524284u;
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+vec2 project_uv(vec3 vp) {
+    float iz = 1.0 / max(-vp.z, 1e-4);
+    vec2 ndc = vec2(vp.x * gi_ubo.proj_info.x * iz, -vp.y * gi_ubo.proj_info.y * iz);
+    return ndc * 0.5 + 0.5;
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+float puddle_mask_xz(vec2 xz) {
+    float n = sin(xz.x * 0.65 + sin(xz.y * 0.45)) * cos(xz.y * 0.55 - cos(xz.x * 0.35));
+    return smoothstep(-0.25, 0.55, n);
+}
+
+float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float r = clamp(float(b >> 2u) / 63.0, 0.06, 1.0);
+    bool is_static_world = (obj_class < 0.08);
+    if (is_static_world && wet_strength > 0.001) {
+        float puddle = 0.45 + 0.55 * puddle_mask_xz(wPos.xz);
+        float up_wet = smoothstep(0.25, 0.85, nW.y) * (0.45 + 0.55 * (1.0 - g3.a)) * puddle;
+        r = mix(r, max(r * 0.48, 0.12), wet_strength * up_wet);
+    }
+    return r;
+}
+
+uint gi_pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
+float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                          (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint gi_face_bucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
+            }
+        }
+    }
+    return vec4(0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+
+    ivec2 full_px = clamp(px * 2, ivec2(0), ivec2(pc.full.xy) - 1);
+    float d0 = texelFetch(lin_depth, full_px, 0).x;
+    float z = gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+    if (d0 <= 0.0 || d0 >= 0.995 || z > 90.0 || (gi_ubo.meta.w & 2u) == 0u) {
+        imageStore(ssr_out, px, vec4(0.0));
+        return;
+    }
+
+    vec4 g3 = texelFetch(gbuf3, full_px, 0);
+    if (g3.r + g3.g + g3.b <= 1e-4) {
+        imageStore(ssr_out, px, vec4(0.0));
+        return;
+    }
+
+    float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, full_px, 0).g : 0.0;
+    vec2 uv = (vec2(full_px) + 0.5) / pc.full.xy;
+    vec3 p = view_pos(uv, z);
+    vec3 v = normalize(-p);
+    vec3 n = decode_totk_normal(g3);
+    vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+    vec3 wPos0 = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+
+    float roughness = decode_totk_roughness(g3, obj_class, nW, wPos0, gi_ubo.p5_cfg.y);
+    // Roughness gate: skip matte grass/bark/dirt (> 0.88); use instant 1-lookup GI indirect specular for semi-rough stone (0.72..0.88)
+    if (roughness > 0.88) {
+        imageStore(ssr_out, px, vec4(0.0));
+        return;
+    }
+    if (roughness > 0.72) {
+        vec3 refl_fb = vec3(0.0);
+        float conf_fb = 0.0;
+        if (gi_ubo.meta.y != 0u) {
+            vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+            vec3 R0 = reflect(-v, n);
+            vec3 rW = normalize(gi_ubo.cam_right.xyz * R0.x + gi_ubo.cam_up.xyz * R0.y + gi_ubo.cam_back.xyz * R0.z);
+            uint lod = gi_lod_for_dist(z);
+            vec4 fb = gi_lookup(wPos + rW * (gi_cell_size(lod) * 2.2), -rW, lod, gi_ubo.meta.x);
+            if (fb.a > 0.001) { refl_fb = fb.rgb; conf_fb = fb.a * 0.55; }
+        }
+        imageStore(ssr_out, px, vec4(refl_fb, conf_fb));
+        return;
+    }
+
+    float r1 = ign(vec2(px) + vec2(pc.full.z * 5.588238, pc.full.z * 11.17647));
+    float r2 = ign(vec2(px) * 1.37 + vec2(pc.full.z * 7.31, pc.full.z * 3.17));
+
+    // GGX cone perturbation around smooth G-buffer normal
+    vec3 upRef = (abs(n.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tV = normalize(cross(upRef, n));
+    vec3 bV = cross(n, tV);
+    float a = roughness * roughness * 0.42;
+    float phi = r1 * 6.2831853;
+    float sin_t = clamp(a * sqrt(r2 / max(1.0 - r2, 0.05)), 0.0, 0.85);
+    vec3 h = normalize(n + (tV * cos(phi) + bV * sin(phi)) * sin_t);
+    vec3 R = reflect(-v, h);
+    if (dot(R, n) <= 0.02) {
+        imageStore(ssr_out, px, vec4(0.0));
+        return;
+    }
+
+    // Zero-division (uv, 1/Z) screen-space raymarch
+    vec3 p0 = p + n * (0.04 + z * 0.004);
+    float max_dist = min(18.0, z * 0.85 + 6.0);
+    if (R.z > 0.001) {
+        float t_near = (-0.25 - p0.z) / R.z;
+        if (t_near <= 0.05) {
+            imageStore(ssr_out, px, vec4(0.0));
+            return;
+        }
+        max_dist = min(max_dist, t_near);
+    }
+    vec3 p1 = p0 + R * max_dist;
+    vec2 uv0 = project_uv(p0);
+    vec2 uv1 = project_uv(p1);
+    float invZ0 = 1.0 / max(-p0.z, 0.05);
+    float invZ1 = 1.0 / max(-p1.z, 0.05);
+
+    vec2 duv = uv1 - uv0;
+    float t_clip = 1.0;
+    if (duv.x >  1e-5) t_clip = min(t_clip, (0.999 - uv0.x) / duv.x);
+    if (duv.x < -1e-5) t_clip = min(t_clip, (0.001 - uv0.x) / duv.x);
+    if (duv.y >  1e-5) t_clip = min(t_clip, (0.999 - uv0.y) / duv.y);
+    if (duv.y < -1e-5) t_clip = min(t_clip, (0.001 - uv0.y) / duv.y);
+    t_clip = clamp(t_clip, 0.0, 1.0);
+    vec2 uv_end = mix(uv0, uv1, t_clip);
+    float invZ_end = mix(invZ0, invZ1, t_clip);
+
+    int steps = int(mix((gi_ubo.p5_cfg.w < 0.5) ? 14.0 : 20.0, 8.0, clamp(roughness / 0.72, 0.0, 1.0)));
+    bool hit = false;
+    vec2 hit_uv = vec2(0.0);
+    float hit_t = 0.0;
+    float prev_s = 0.0;
+    float prev_rz = -p0.z;
+    float prev_sz = z;
+
+    for (int i = 1; i <= steps; i++) {
+        float frac = (float(i) - 0.5 + (r2 - 0.5) * 0.65) / float(steps);
+        float s = pow(frac, 1.35);
+        vec2 suv = mix(uv0, uv_end, s);
+        float rz = 1.0 / mix(invZ0, invZ_end, s);
+        float sd = textureLod(lin_depth, suv, 0.0).x;
+        if (sd <= 0.0 || sd >= 0.995) { prev_s = s; prev_rz = rz; prev_sz = gi_ubo.proj_info.z; continue; }
+        float sz = gi_ubo.proj_info.w + sd * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+        float step_dz = max(abs(rz - prev_rz), 0.12);
+        float thick = max(0.28 + sz * 0.035, step_dz * 1.6);
+        bool crossed = (prev_rz <= prev_sz + 0.06) && (rz > sz + 0.02);
+        bool inside  = (rz > sz + 0.02) && (rz < sz + thick);
+        if (inside || (crossed && rz < sz + thick * 2.0)) {
+            // 3-step binary refinement
+            float lo = prev_s, hi = s;
+            for (int b = 0; b < 3; b++) {
+                float mid = 0.5 * (lo + hi);
+                vec2 muv = mix(uv0, uv_end, mid);
+                float mrz = 1.0 / mix(invZ0, invZ_end, mid);
+                float msz = gi_ubo.proj_info.w + textureLod(lin_depth, muv, 0.0).x * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+                if (mrz > msz + 0.02) hi = mid; else lo = mid;
+            }
+            hit_t = hi * t_clip;
+            hit_uv = mix(uv0, uv_end, hi);
+            hit = true;
+            break;
+        }
+        prev_s = s;
+        prev_rz = rz;
+        prev_sz = sz;
+    }
+
+    vec3 refl = vec3(0.0);
+    float conf = 0.0;
+    if (hit) {
+        vec2 edge = min(hit_uv, 1.0 - hit_uv);
+        float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+        vec3 sc = max(textureLod(scene_in, hit_uv, 0.0).rgb, vec3(0.0));
+        float l = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+        if (l > 4.0) sc *= (4.0 / l);
+        refl = sc;
+        conf = edge_fade * (1.0 - hit_t * 0.35);
+    }
+
+    // World-Space 8 MiB GI Cache Ray-Miss Fallback (continuous off-screen reflections!)
+    if (conf < 0.95 && gi_ubo.meta.y != 0u) {
+        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+        vec3 rW = normalize(gi_ubo.cam_right.xyz * R.x + gi_ubo.cam_up.xyz * R.y + gi_ubo.cam_back.xyz * R.z);
+        uint lod = gi_lod_for_dist(z);
+        float cs = gi_cell_size(lod);
+        vec4 fb = gi_lookup(wPos + rW * (cs * 2.5), -rW, lod, gi_ubo.meta.x);
+        if (fb.a <= 0.001) {
+            fb = gi_lookup(wPos + nW * (cs * 1.2), -nW, lod, gi_ubo.meta.x);
+        }
+        if (fb.a > 0.001) {
+            refl = mix(fb.rgb, refl, conf);
+            conf = max(conf, fb.a * 0.65);
+        }
+    }
+
+    imageStore(ssr_out, px, vec4(max(refl, vec3(0.0)), conf));
+}

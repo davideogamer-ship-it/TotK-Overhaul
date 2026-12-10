@@ -1,0 +1,475 @@
+#version 450
+// Clean-room MIT 5-Tap Cross-Bilateral Upsample/Denoise + 4-Tap Tent Volumetric Composite + Linear HDR Apply
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D lin_depth;            // R32F linear depth (view_dist / far)
+layout(binding = 1, r11f_g11f_b10f) uniform image2D scene;  // Lit HDR scene color (in-place composite)
+layout(binding = 2) uniform sampler2D ao_ssil_in;           // RGBA16F from overhaul_xegtao.comp (half or full res)
+layout(binding = 3) uniform sampler2D sun_vis;              // Half-res lighting target (.a = sun visibility)
+layout(binding = 4) uniform sampler2D vol_in;               // Quarter-res RGBA16F from overhaul_volumetric.comp
+layout(binding = 5) uniform sampler2D gbuf0;                // color[0] RGBA8_UNORM (IDs / material)
+layout(binding = 6) uniform sampler2D gbuf1;                // color[1] RGBA8_SRGB (real linear diffuse albedo)
+layout(binding = 7) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (normals / material)
+layout(binding = 8, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+layout(binding = 9, std140) uniform GiCam {
+    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
+    vec4 cam_up;      // xyz = up,    w = gi_strength
+    vec4 cam_back;    // xyz = back,  w = 0.0
+    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
+    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
+    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags (bit0=g0, bit1=g3, bit2=probe_req, bit3=hist_ok)
+    vec4 prev_vp[4];
+    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+    vec4 sun_dir;     // xyz = view-space sun dir, w = world sun elevation
+    vec4 env_tint;    // rgb = biome/time-of-day tint, a = biome_fog_scale
+} gi_ubo;
+layout(binding = 10, std430) writeonly buffer GbufProbe {
+    vec4 samples[80];
+} probe;
+layout(binding = 11) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
+layout(binding = 12) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
+layout(binding = 13, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
+
+layout(push_constant) uniform Params {
+    vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_strength (0..1)
+    vec4 light;  // x: 1/ao_w, y: 1/ao_h, z: ao_w, w: ao_h
+    vec4 size;   // x: width, y: height, z: 1/width, w: 1/height
+    vec4 opt;    // x: fog_strength (0..1), y: debug_mode (0..6), z: has_sun_vis, w: ssil_strength
+} pc;
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
+}
+
+float lin_to_z(float d) {
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+vec3 pos_at(ivec2 q) {
+    q = clamp(q, ivec2(0), ivec2(pc.size.xy) - 1);
+    return view_pos((vec2(q) + 0.5) * pc.size.zw, lin_to_z(texelFetch(lin_depth, q, 0).x));
+}
+
+vec3 normal_at(ivec2 px, vec3 p) {
+    ivec2 last = ivec2(pc.size.xy) - 1;
+    vec3 l = pos_at(px - ivec2(1, 0)), r = pos_at(px + ivec2(1, 0));
+    vec3 d = pos_at(px - ivec2(0, 1)), u = pos_at(px + ivec2(0, 1));
+    bool take_r = px.x == 0 || (px.x < last.x && abs(r.z - p.z) < abs(p.z - l.z));
+    bool take_u = px.y == 0 || (px.y < last.y && abs(u.z - p.z) < abs(p.z - d.z));
+    vec3 n = cross(take_r ? (r - p) : (p - l), take_u ? (u - p) : (p - d));
+    float l2 = dot(n, n);
+    if (l2 < 1e-12) return vec3(0.0, 0.0, 1.0);
+    n *= inversesqrt(l2);
+    return dot(n, p) > 0.0 ? -n : n;
+}
+
+vec3 multi_bounce_ao(float ao, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+const uint GI_BUCKET_MASK = 524284u;
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+uint gi_pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
+float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                          (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint gi_face_bucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+float puddle_mask_xz(vec2 xz) {
+    float n = sin(xz.x * 0.65 + sin(xz.y * 0.45)) * cos(xz.y * 0.55 - cos(xz.x * 0.35));
+    return smoothstep(-0.25, 0.55, n);
+}
+
+float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength, out float wet_amt) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float r = clamp(float(b >> 2u) / 63.0, 0.06, 1.0);
+    wet_amt = 0.0;
+    bool is_static_world = (obj_class < 0.08);
+    if (is_static_world && wet_strength > 0.001) {
+        float puddle = 0.45 + 0.55 * puddle_mask_xz(wPos.xz);
+        wet_amt = wet_strength * smoothstep(0.25, 0.85, nW.y) * (0.45 + 0.55 * (1.0 - g3.a)) * puddle;
+        r = mix(r, max(r * 0.48, 0.12), wet_amt);
+    }
+    return r;
+}
+
+float lagarde_spec_occ(float ndotv, float ao, float roughness) {
+    return clamp(pow(max(ndotv + ao, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    float d0 = texelFetch(lin_depth, px, 0).x;
+    float z = lin_to_z(d0);
+    bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
+
+    int dbg = int(pc.opt.y + 0.5);
+
+    // One-shot 16-sample G-buffer numerical probe (written once on frame ~180 for exact channel decoding)
+    if ((gi_ubo.meta.w & 4u) != 0u) {
+        int W = int(pc.size.x), H = int(pc.size.y);
+        for (int r = 0; r < 4; r++) {
+            int sy = (H * (r * 2 + 1)) / 8;
+            if (px.y != sy) continue;
+            for (int c = 0; c < 4; c++) {
+                int sx = (W * (c * 2 + 1)) / 8;
+                if (px.x != sx) continue;
+                int idx = (r * 4 + c) * 5;
+                vec3 nv = vec3(0.0);
+                vec3 nw = vec3(0.0);
+                if (!is_sky) {
+                    nv = normal_at(px, view_pos(uv, z));
+                    nw = normalize(gi_ubo.cam_right.xyz * nv.x + gi_ubo.cam_up.xyz * nv.y + gi_ubo.cam_back.xyz * nv.z);
+                }
+                vec3 sc = imageLoad(scene, px).rgb;
+                float sl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+                probe.samples[idx + 0] = vec4(nv, z);
+                probe.samples[idx + 1] = vec4(nw, sl);
+                probe.samples[idx + 2] = texelFetch(gbuf0, px, 0);
+                probe.samples[idx + 3] = texelFetch(gbuf1, px, 0);
+                probe.samples[idx + 4] = texelFetch(gbuf3, px, 0);
+            }
+        }
+    }
+
+    if (dbg == 4) {
+        float ld = clamp(log2(1.0 + z) / 10.0, 0.0, 1.0);
+        imageStore(scene, px, vec4(ld, ld, ld, 1.0));
+        return;
+    }
+    if (dbg == 6) {
+        float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+        imageStore(scene, px, vec4(vis, vis, vis, 1.0));
+        return;
+    }
+    if (dbg == 3) {
+        vec3 n = vec3(0.0, 0.0, 1.0);
+        if (!is_sky) {
+            if ((gi_ubo.meta.w & 2u) != 0u) {
+                vec4 g3 = texelFetch(gbuf3, px, 0);
+                n = (g3.r + g3.g + g3.b > 1e-4) ? decode_totk_normal(g3) : normal_at(px, view_pos(uv, z));
+            } else {
+                n = normal_at(px, view_pos(uv, z));
+            }
+        }
+        imageStore(scene, px, vec4((n * 0.5 + 0.5) * 0.30, 1.0));
+        return;
+    }
+    if (dbg == 7) {
+        vec3 out_c = vec3(0.008, 0.012, 0.020);
+        if (!is_sky && gi_ubo.meta.y != 0u) {
+            vec3 p = view_pos(uv, z);
+            vec3 n;
+            if ((gi_ubo.meta.w & 2u) != 0u) {
+                vec4 g3 = texelFetch(gbuf3, px, 0);
+                n = (g3.r + g3.g + g3.b > 1e-4) ? decode_totk_normal(g3) : normal_at(px, p);
+            } else {
+                n = normal_at(px, p);
+            }
+            vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+            vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+            uint lod = gi_lod_for_dist(z);
+            float cellSize = gi_cell_size(lod);
+            ivec3 cc = ivec3(floor(wPos / cellSize));
+            uint checksum;
+            uint baseIdx = gi_hash_cell(cc, gi_face_bucket(nW), lod, checksum);
+            for (uint slot = 0u; slot < 4u; ++slot) {
+                uvec4 e = gi.cells[baseIdx + slot];
+                if (e.x == checksum) {
+                    uint slotFrame = e.w >> 1u;
+                    bool is_vfx = ((e.w & 1u) != 0u);
+                    uint age = (gi_ubo.meta.x >= slotFrame) ? (gi_ubo.meta.x - slotFrame) : 0u;
+                    uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+                    if (age <= ttl) {
+                        vec2 rg = unpackHalf2x16(e.y);
+                        vec2 bw = unpackHalf2x16(e.z);
+                        float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                        vec3 raw_rad = max(vec3(rg, bw.x), vec3(0.0)) * fade;
+                        out_c = (raw_rad / (vec3(1.0) + raw_rad)) * 0.35;
+                        break;
+                    }
+                }
+            }
+        }
+        imageStore(scene, px, vec4(out_c, 1.0));
+        return;
+    }
+    if (dbg == 8) {
+        vec3 c0 = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).rgb * 0.28 : vec3(0.28, 0.0, 0.28);
+        imageStore(scene, px, vec4(c0, 1.0));
+        return;
+    }
+    if (dbg == 9) {
+        vec3 c1 = (gi_ubo.meta.z != 0u) ? texelFetch(gbuf1, px, 0).rgb * 0.28 : vec3(0.28, 0.0, 0.28);
+        imageStore(scene, px, vec4(c1, 1.0));
+        return;
+    }
+    if (dbg == 10) {
+        vec3 c3 = ((gi_ubo.meta.w & 2u) != 0u) ? texelFetch(gbuf3, px, 0).rgb * 0.28 : vec3(0.28, 0.0, 0.28);
+        imageStore(scene, px, vec4(c3, 1.0));
+        return;
+    }
+    if (dbg == 11) {
+        vec3 c3a = ((gi_ubo.meta.w & 2u) != 0u) ? vec3(texelFetch(gbuf3, px, 0).a * 0.28) : vec3(0.28, 0.0, 0.28);
+        imageStore(scene, px, vec4(c3a, 1.0));
+        return;
+    }
+    if (dbg == 12) {
+        vec3 sr = is_sky ? vec3(0.0) : max(textureLod(ssr_in, uv, 0.0).rgb, vec3(0.0));
+        imageStore(scene, px, vec4((sr / (vec3(1.0) + sr)) * 0.40, 1.0));
+        return;
+    }
+    if (dbg == 13) {
+        vec3 out_r = vec3(0.0);
+        if (!is_sky && (gi_ubo.meta.w & 2u) != 0u) {
+            vec4 g3 = texelFetch(gbuf3, px, 0);
+            float oc = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).g : 0.0;
+            vec3 n = decode_totk_normal(g3);
+            vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+            vec3 p_d13 = view_pos(uv, z);
+            vec3 wPos_d13 = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p_d13.x + gi_ubo.cam_up.xyz * p_d13.y + gi_ubo.cam_back.xyz * p_d13.z;
+            float wet_amt;
+            float r = decode_totk_roughness(g3, oc, nW, wPos_d13, gi_ubo.p5_cfg.y, wet_amt);
+            out_r = mix(vec3(r), vec3(0.15, 0.85, 0.65), wet_amt * 0.6) * 0.30;
+        }
+        imageStore(scene, px, vec4(out_r, 1.0));
+        return;
+    }
+    if (dbg == 14) {
+        vec3 cm = vec3(0.0);
+        if (!is_sky && (gi_ubo.meta.w & 1u) != 0u) {
+            float oc = texelFetch(gbuf0, px, 0).g;
+            if (oc > 0.90) cm = vec3(1.0, 0.2, 0.2);          // Link (253)
+            else if (oc > 0.58) cm = vec3(0.2, 0.9, 1.0);     // Held items (160)
+            else if (oc > 0.44) cm = vec3(1.0, 0.85, 0.2);    // NPCs / creatures (125)
+            else if (oc > 0.08) cm = vec3(0.2, 0.85, 0.25);   // Foliage (32)
+            else cm = vec3(0.25, 0.45, 0.95);                 // Terrain / static world (0)
+        }
+        imageStore(scene, px, vec4(cm * 0.30, 1.0));
+        return;
+    }
+
+    // --- Joint-Bilateral Upsample + Phase 7 Temporal XeGTAO/SSIL Accumulation (prev_vp + neighborhood clamp) ---
+    float ao_val = 1.0;
+    vec3 ssil_val = vec3(0.0);
+    if (!is_sky && (pc.proj.w > 0.001 || pc.opt.w > 0.001 || dbg == 1 || dbg == 2)) {
+        bool half_res = (pc.light.z < pc.size.x * 0.75);
+        ivec2 ao_max = ivec2(pc.light.zw) - 1;
+        ivec2 full_max = ivec2(pc.size.xy) - 1;
+        float z_tol = max(0.06, z * 0.035);
+        vec4 filt;
+        vec4 m1 = vec4(0.0);
+        vec4 m2 = vec4(0.0);
+        float mw = 0.0;
+        if (half_res) {
+            ivec2 hp = clamp(px >> 1, ivec2(0), ao_max);
+            vec4 accum = vec4(0.0);
+            float wsum = 0.0;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec2 qh = clamp(hp + ivec2(dx, dy), ivec2(0), ao_max);
+                    ivec2 qf = clamp(qh * 2, ivec2(0), full_max);
+                    float qz = lin_to_z(texelFetch(lin_depth, qf, 0).x);
+                    vec2 dxy = vec2(qf - px);
+                    float w_sp = exp(-dot(dxy, dxy) * 0.28);
+                    float dz = abs(qz - z) / z_tol;
+                    float w_z = exp(-dz * dz * 2.5);
+                    float w = w_sp * w_z;
+                    vec4 s = texelFetch(ao_ssil_in, qh, 0);
+                    accum += s * w;
+                    wsum += w;
+                    if (w_z > 0.25) { m1 += s * w; m2 += (s * s) * w; mw += w; }
+                }
+            }
+            filt = (wsum > 1e-5) ? (accum / wsum) : texelFetch(ao_ssil_in, hp, 0);
+        } else {
+            // 9-tap depth-aware bilateral (4 cardinal +-1 + 4 diagonal +-2) dissolves 2x2 GI quads cleanly
+            vec4 c0 = texelFetch(ao_ssil_in, px, 0);
+            vec4 accum = c0 * 2.0;
+            float wsum = 2.0;
+            m1 = c0 * 2.0;
+            m2 = (c0 * c0) * 2.0;
+            mw = 2.0;
+            const ivec2 offs[8] = ivec2[8](
+                ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+                ivec2(-2, -2), ivec2(2, -2), ivec2(-2, 2), ivec2(2, 2)
+            );
+            for (int i = 0; i < 8; i++) {
+                ivec2 q = clamp(px + offs[i], ivec2(0), full_max);
+                float qz = lin_to_z(texelFetch(lin_depth, q, 0).x);
+                float dz = abs(qz - z) / z_tol;
+                float sp_w = (i < 4) ? 1.0 : 0.65;
+                float w = exp(-dz * dz * 1.5) * sp_w;
+                vec4 s = texelFetch(ao_ssil_in, q, 0);
+                accum += s * w;
+                wsum += w;
+                if (w > 0.15) { m1 += s * w; m2 += (s * s) * w; mw += w; }
+            }
+            filt = accum / wsum;
+        }
+        m1 = (mw > 1e-5) ? (m1 / mw) : filt;
+        m2 = (mw > 1e-5) ? (m2 / mw) : (filt * filt);
+        vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
+        vec4 nb_min = max(m1 - sigma * 1.5, vec4(0.0));
+        vec4 nb_max = m1 + sigma * 1.5;
+
+        bool hist_ok = ((gi_ubo.meta.w & 8u) != 0u) && (gi_ubo.meta.y != 0u);
+        bool is_char = ((gi_ubo.meta.w & 1u) != 0u) && (texelFetch(gbuf0, px, 0).g > 0.251);
+        if (hist_ok && !is_char) {
+            vec3 p_h = view_pos(uv, z);
+            vec3 wPos_h = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p_h.x + gi_ubo.cam_up.xyz * p_h.y + gi_ubo.cam_back.xyz * p_h.z;
+            vec4 wp = vec4(wPos_h, 1.0);
+            vec4 clip = vec4(dot(gi_ubo.prev_vp[0], wp), dot(gi_ubo.prev_vp[1], wp),
+                             dot(gi_ubo.prev_vp[2], wp), dot(gi_ubo.prev_vp[3], wp));
+            if (clip.w > 1e-5) {
+                vec2 ndc = clip.xy / clip.w;
+                vec2 puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if (puv.x > 0.002 && puv.x < 0.998 && puv.y > 0.002 && puv.y < 0.998) {
+                    vec4 h = textureLod(ao_hist_in, puv, 0.0);
+                    h = clamp(h, nb_min, nb_max);
+                    filt = mix(h, filt, 0.22);
+                }
+            }
+        }
+        imageStore(ao_hist_out, px, vec4(max(filt.rgb, vec3(0.0)), clamp(filt.a, 0.0, 1.0)));
+        ao_val = mix(1.0, filt.a, pc.proj.w);
+        ssil_val = filt.rgb;
+    } else {
+        imageStore(ao_hist_out, px, vec4(0.0, 0.0, 0.0, 1.0));
+    }
+
+    if (dbg == 1) {
+        imageStore(scene, px, vec4(vec3(pow(ao_val, 1.6) * 0.30), 1.0));
+        return;
+    }
+    if (dbg == 2) {
+        vec3 d = max(ssil_val, vec3(0.0));
+        imageStore(scene, px, vec4((d / (vec3(1.0) + d)) * 0.40, 1.0));
+        return;
+    }
+
+    // --- 1-Tap Hardware-Bilinear Quarter-Res Volumetric Fog Composite (FF13 Overhaul) ---
+    vec3 vol_fog = (pc.opt.x > 0.001 || dbg == 5) ? textureLod(vol_in, uv, 0.0).rgb : vec3(0.0);
+
+    if (dbg == 5) {
+        vec3 d = max(vol_fog * 4.0, vec3(0.0));
+        imageStore(scene, px, vec4((d / (vec3(1.0) + d)) * 0.40, 1.0));
+        return;
+    }
+
+    // --- HDR-Safe Linear Composite (Phase 4+5: Multi-Bounce AO, SSIL+GI, Lagarde Specular Occlusion + SSSR, Wet & Skin) ---
+    vec4 cur = imageLoad(scene, px);
+    vec3 col = cur.rgb;
+    if (!is_sky) {
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float emissive_protect = smoothstep(0.55, 1.9, luma);
+        bool have_g3 = ((gi_ubo.meta.w & 2u) != 0u);
+        vec4 g3 = have_g3 ? texelFetch(gbuf3, px, 0) : vec4(0.0, 0.0, 1.0, 1.0);
+        float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).g : 0.0;
+
+        // Soft-blend XeGTAO against TotK's baked cavity AO (color[3].a) so dark cracks aren't over-crushed
+        float ao_eff = have_g3 ? mix(ao_val, max(ao_val, 0.35 + 0.65 * ao_val), 1.0 - g3.a) : ao_val;
+
+        vec3 surf_albedo;
+        float g1_alpha = 0.0;
+        if (gi_ubo.meta.z != 0u) {
+            vec4 g1 = texelFetch(gbuf1, px, 0);
+            surf_albedo = clamp(g1.rgb, vec3(0.04), vec3(0.95));
+            g1_alpha = g1.a;
+            vec3 ao_rgb = mix(multi_bounce_ao(ao_eff, surf_albedo), vec3(1.0), emissive_protect);
+            col = col * ao_rgb + ssil_val * surf_albedo * (0.92 * (1.0 - 0.75 * emissive_protect));
+        } else {
+            surf_albedo = clamp(col / max(luma + 0.15, 0.15), vec3(0.05), vec3(0.95));
+            vec3 ao_rgb = mix(multi_bounce_ao(ao_eff, surf_albedo), vec3(1.0), emissive_protect);
+            col = col * ao_rgb + ssil_val * (0.48 * (1.0 - 0.75 * emissive_protect));
+        }
+
+        // Phase 5: Lagarde Specular Occlusion + Denoised SSSR Reflections + Optional wet_mask & skin_shading_scatter
+        if (have_g3 && (g3.r + g3.g + g3.b > 1e-4)) {
+            vec3 p = view_pos(uv, z);
+            vec3 v = normalize(-p);
+            vec3 n = decode_totk_normal(g3);
+            vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+            vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+            float ndotv = clamp(dot(n, v), 0.01, 1.0);
+            float wet_amt;
+            float roughness = decode_totk_roughness(g3, obj_class, nW, wPos, gi_ubo.p5_cfg.y, wet_amt);
+
+            // Phase 7: Back-Lit Foliage & Grass Subsurface Translucency (g1_alpha > 0.50 = leaves/grass)
+            if (g1_alpha > 0.50 && gi_ubo.sun_dir.w > -0.05 && z < 160.0) {
+                float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+                float back_lit = pow(clamp(dot(-v, gi_ubo.sun_dir.xyz), 0.0, 1.0), 4.0) * (0.25 + 0.75 * vis);
+                float rim_trans = clamp(1.0 - ndotv, 0.0, 1.0) * vis;
+                vec3 sun_tint = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.rgb : vec3(1.12, 1.0, 0.72);
+                vec3 foliage_sss = surf_albedo * sun_tint * (back_lit * 0.42 + rim_trans * 0.12);
+                col += min(foliage_sss, vec3(0.35)) * (1.0 - 0.75 * emissive_protect);
+            }
+
+            if (gi_ubo.p5_cfg.x > 0.001 && roughness < 0.88) {
+                vec4 ssr = textureLod(ssr_in, uv, 0.0);
+                if (ssr.a > 0.001) {
+                    float spec_occ = lagarde_spec_occ(ndotv, ao_eff, roughness);
+                    float f0_scalar = mix(0.04, 0.075, wet_amt);
+                    float fresnel = f0_scalar + (1.0 - f0_scalar) * pow(1.0 - ndotv, 5.0);
+                    float gloss = (1.0 - roughness) * (1.0 - roughness);
+                    float ssr_w = gi_ubo.p5_cfg.x * ssr.a * spec_occ * fresnel * (0.25 + 0.75 * gloss) * (1.0 - 0.55 * emissive_protect);
+                    col += max(ssr.rgb, vec3(0.0)) * ssr_w;
+                }
+            }
+
+            // Optional OoT Switch 2 skin_shading_scatter (Link=253, or humanoid NPC=125 excluding foliage g1.a>=0.15)
+            if (gi_ubo.p5_cfg.z > 0.001 && (obj_class > 0.90 || (obj_class > 0.44 && obj_class < 0.56 && g1_alpha < 0.15))) {
+                float alb_luma = dot(surf_albedo, vec3(0.2126, 0.7152, 0.0722));
+                if (surf_albedo.r > surf_albedo.g * 1.08 && surf_albedo.g > surf_albedo.b * 1.05 && alb_luma > 0.08) {
+                    float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+                    float wrap_rim = pow(1.0 - ndotv, 2.2) * (0.45 + 0.55 * vis);
+                    vec3 sss = vec3(1.0, 0.42, 0.25) * surf_albedo * (wrap_rim * 0.12 + dot(ssil_val, vec3(0.333)) * 0.06);
+                    col += min(sss * gi_ubo.p5_cfg.z, vec3(0.10)) * (1.0 - 0.7 * emissive_protect);
+                }
+            }
+        }
+    }
+    col += vol_fog;
+    imageStore(scene, px, vec4(max(col, vec3(0.0)), cur.a));
+}

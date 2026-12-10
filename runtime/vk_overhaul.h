@@ -1,0 +1,81 @@
+// Clean-room MIT Graphics Overhaul runtime module for TotK-Overhaul.
+// Runs Switch 2-inspired compute passes (Visibility-Bitmask XeGTAO + SSIL Colored Bounce +
+// Cross-Bilateral Filter + Volumetric Fog/Sun-Shafts) in linear HDR space right after TotK's
+// lighting composite pass.
+#pragma once
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct VkExec VkExec;
+typedef struct VkExecJob VkExecJob;
+typedef struct VkExecTarget VkExecTarget;
+
+typedef struct {
+    int enabled;        // 0 = off, 1 = on (live A/B toggle via INSERT)
+    int preset;         // 0 = Performance, 1 = Balanced, 2 = Ultra, 3 = Max, 4 = Cinematic
+    int ao_strength;    // 0..100 (%)
+    int ao_radius_cm;   // 40..200 (cm)
+    int ssil_strength;  // 0..130 (%)
+    int gi_strength;    // 0..130 (%)
+    int ssr_strength;   // 0..120 (%)
+    int water_strength; // 0..100 (%)
+    int wet_strength;   // 0..100 (%)
+    int skin_strength;  // 0..100 (%)
+    int fog_strength;   // 0..100 (%)
+    int dof_strength;   // 0..100 (%) (default 45, gated by dof_on)
+    int lod_bias_100;   // -100..0 (hundredths of a mip level, default -50 = -0.50)
+    int debug_view;     // 0=Off, 1..11=Phase3/4, 12=SSSR, 13=Roughness+Wet, 14=ClassMask, 15=WaterSSR
+    // Per-effect ON/OFF toggles (preserve slider values when toggled off; 0.00 ms GPU bypass)
+    int ao_on;
+    int ssil_on;
+    int gi_on;
+    int ssr_on;
+    int water_on;
+    int vfx_on;
+    int wet_on;
+    int skin_on;
+    int fog_on;
+    int dof_on;
+} VkOverhaulCfg;
+
+typedef struct {
+    int hook_active;
+    int gi_active;
+    int ssr_active;
+    int has_gbuf_albedo;
+    uint32_t width, height;
+    uint32_t ao_w, ao_h;
+    uint32_t vol_w, vol_h;
+    uint32_t ssr_w, ssr_h;
+    float gpu_ms;
+    uint32_t frame_count;
+} VkOverhaulStats;
+
+// Always 1 so B10G11R11 scene color targets receive STORAGE_BIT at creation for live ON/OFF toggling.
+int vk_overhaul_want_hook(void);
+float vk_overhaul_lod_bias(void);
+
+// Thread-safe config accessors for the F1 ImGui Overhaul tab and INSERT hotkey.
+void vk_overhaul_get_cfg(VkOverhaulCfg *out);
+void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini);
+int  vk_overhaul_toggle(void);   // returns new enabled state (0 or 1)
+void vk_overhaul_apply_preset(int preset, int save_ini);
+void vk_overhaul_reset_defaults(int save_ini);
+void vk_overhaul_clear_gi_cache(void);
+void vk_overhaul_get_stats(VkOverhaulStats *out);
+
+// Replay hooks (called from vk_contact.c and vk_dlaa.c).
+void vk_overhaul_log_gbuffer(const VkExec *ex);
+void vk_overhaul_exec(VkExec *ex, const VkExecJob *j);
+int  vk_overhaul_want_vfx_gi(void);
+void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy);
+void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v);
+void vk_overhaul_release(void);
+
+#ifdef __cplusplus
+}
+#endif

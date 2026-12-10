@@ -1,0 +1,172 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// Clean-room MIT Quarter-Resolution Volumetric Fog, Dual-Lobe Sun-Shafts & Spherical Point-Light Volumetrics
+// Phase 10: 12-step raymarch with 6-tap unshadowed spherical point-light volume scattering from GI emissives
+// (torches, campfires, lanterns, Brightblooms, shrines) + FP16 color accumulators (~0.08 ms at 640x360).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D lin_depth;             // R32F linear depth (view_dist / far)
+layout(binding = 1) uniform sampler2D sun_vis;               // Half-res lighting target (.a = sun visibility)
+layout(binding = 2, rgba16f) uniform writeonly image2D vol_out;
+layout(binding = 3, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+layout(binding = 4, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+    vec4 sun_dir;
+    vec4 env_tint;    // rgb = biome/time-of-day tint, a = biome_fog_scale
+} gi_ubo;
+
+layout(push_constant) uniform Params {
+    vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: fog_strength (0..1)
+    vec4 light;  // xyz: view-space dir toward sun, w: has_sun_vis
+    vec4 size;   // x: vol_w, y: vol_h, z: 1/vol_w, w: 1/vol_h
+    vec4 opt;    // x: frame_phase, yzw: reserved
+} pc;
+
+const uint GI_BUCKET_MASK = 524284u;
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5));
+}
+
+uint gi_pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float gi_cell_size(uint lod) { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                          (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint gi_face_bucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+f16vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                return max(f16vec3(rg.x, rg.y, bw.x), f16vec3(0.0hf)) * float16_t(bw.y * fade);
+            }
+        }
+    }
+    return f16vec3(0.0hf);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+
+    if (pc.proj.w <= 0.001) {
+        imageStore(vol_out, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    float d0 = textureLod(lin_depth, uv, 0.0).x;
+    bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
+    float z = is_sky ? 140.0 : min(gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w), 140.0);
+
+    // < 2.4 m foreground guard so Link & near geometry never wash out
+    float fg_guard = smoothstep(2.4, 16.0, z);
+    float vis = (pc.light.w > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+
+    vec3 vdir = normalize(view_pos(uv, 1.0));
+    vec3 vdirW = normalize(gi_ubo.cam_right.xyz * vdir.x + gi_ubo.cam_up.xyz * vdir.y + gi_ubo.cam_back.xyz * vdir.z);
+    float cos_sun = dot(vdir, normalize(pc.light.xyz));
+    // Dual-lobe Henyey-Greenstein Mie phase (capped core peak to prevent outdoor bloom white-out)
+    float phase = 0.65 * min(hg_phase(cos_sun, 0.78), 1.35) + 0.35 * hg_phase(cos_sun, 0.28);
+
+    float jitter = ign(vec2(px) + vec2(pc.opt.x * 5.588238, pc.opt.x * 11.17647));
+    float shaft = 0.0;
+    f16vec3 local_vol = f16vec3(0.0hf);
+    bool do_gi_vol = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
+    float cave_mask = 1.0 - clamp(vis, 0.0, 1.0);
+
+    const int STEPS = 12;
+    for (int i = 0; i < STEPS; i++) {
+        float t = (float(i) + jitter) / float(STEPS);
+        float sample_z = z * t;
+        if (pc.light.w > 0.5) {
+            vec2 suv = clamp(uv + vec2(pc.light.x, -pc.light.y) * (0.045 * (1.0 - t)), vec2(0.0), vec2(1.0));
+            float svis = textureLod(sun_vis, suv, 0.0).a;
+            shaft += svis * exp(-sample_z * 0.012);
+        }
+        // Phase 10: 6-tap unshadowed spherical point-light volumetric scattering (torches, fires, lanterns, Brightblooms)
+        if (do_gi_vol && ((i & 1) == 0) && sample_z > 1.8 && sample_z < 65.0) {
+            vec3 sp = view_pos(uv, sample_z);
+            vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
+            uint lod = (sample_z < 22.0) ? 1u : 2u;
+            f16vec3 e0 = gi_emitter_lookup(wS, vec3(0.0, 1.0, 0.0), lod, gi_ubo.meta.x);
+            f16vec3 e1 = gi_emitter_lookup(wS, -vdirW, lod, gi_ubo.meta.x);
+            f16vec3 e2 = gi_emitter_lookup(wS, vec3(0.0, -1.0, 0.0), lod, gi_ubo.meta.x);
+            f16vec3 em = max(max(e0, e1), e2);
+            float16_t el = dot(em, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
+            if (el > 1.15hf) {
+                f16vec3 excess = em * ((el - 1.15hf) / max(el, 1e-3hf));
+                float att = (exp(-sample_z * 0.022) / (1.0 + sample_z * 0.04)) * 0.028 * (0.45 + 0.75 * cave_mask);
+                local_vol += excess * float16_t(att);
+            }
+        }
+    }
+    shaft /= float(STEPS);
+
+    float sky_fade = is_sky ? 0.12 : 1.0;
+    float dist_tau = 1.0 - exp(-max(z - 4.0, 0.0) * 0.015);
+    f16vec3 env_rgb = (gi_ubo.env_tint.a > 0.01) ? f16vec3(gi_ubo.env_tint.rgb) : f16vec3(1.0hf, 0.90hf, 0.72hf);
+    float env_scale = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.a : 1.0;
+    f16vec3 sun_scatter = env_rgb * float16_t(shaft * phase * 0.045 * fg_guard * dist_tau * sky_fade);
+    float cave_depth = 1.0 - exp(-max(z - 5.0, 0.0) * 0.018);
+    f16vec3 cave_tint = mix(f16vec3(0.018hf, 0.024hf, 0.032hf), f16vec3(0.016hf, 0.014hf, 0.034hf),
+                            float16_t(clamp((env_scale - 1.0) * 2.5, 0.0, 1.0)));
+    f16vec3 cave_haze = cave_tint * float16_t(cave_mask * cave_depth * fg_guard);
+    local_vol = min(local_vol * float16_t(fg_guard), f16vec3(0.22hf));
+
+    f16vec3 vol = max((sun_scatter + cave_haze + local_vol) * float16_t(pc.proj.w * env_scale), f16vec3(0.0hf));
+    imageStore(vol_out, px, vec4(vec3(vol), 1.0));
+}

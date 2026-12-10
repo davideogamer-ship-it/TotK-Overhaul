@@ -1,0 +1,167 @@
+// Native F1 ImGui "Overhaul" tab for TotK-Overhaul.
+#include "imgui.h"
+#include "vk_overhaul.h"
+
+#include <cstdio>
+
+static const char *kPresetNames[] = {
+    "Performance",
+    "Balanced",
+    "Ultra",
+    "Max",
+    "Cinematic",
+};
+
+static const char *kPresetDescs[] = {
+    "~0.8 ms | Half-Res AO/SSIL/GI + Water SSR + VolFog | SSSR, Wet, Skin & DoF bypassed (0.00 ms)",
+    "~1.4 ms | Half-Res AO + Full Effect Suite (SSIL, GI, SSSR, Water, Wet, Skin, VolFog) | DoF OFF",
+    "~1.9 ms | Full-Res 2-Slice IGN AO + Full Effect Suite (Recommended Default for 1440p) | DoF OFF",
+    "~2.4 ms | Full-Res 3-Slice AO + 20-Step SSSR + Max Detail & Crisp Mip Bias (-0.70) | DoF OFF",
+    "~2.7 ms | Max Tier + Rich Volumetric Atmosphere + Cinematic Bokeh DoF ON (Link Auto-Focus)",
+};
+
+static const char *kDebugNames[] = {
+    "Off (Final HDR Composite)",
+    "1: Visibility-Bitmask XeGTAO",
+    "2: SSIL + World-Space GI Bounce",
+    "3: G-Buffer Decoded View Normals",
+    "4: Linear Depth",
+    "5: Volumetric Fog / Sun Shafts",
+    "6: Sun Visibility Mask",
+    "7: World-Space GI Radiance Cache",
+    "8: G-Buffer 0 (IDs / Material RGB)",
+    "9: G-Buffer 1 (Diffuse Albedo Linear)",
+    "10: G-Buffer 3 (Normals / Mat RGB)",
+    "11: G-Buffer 3 (Alpha Channel)",
+    "12: Phase 5 SSSR Reflections (Denoised)",
+    "13: G-Buffer Roughness + Wet Mask",
+    "14: Object Class & Skin/Wet Gate Mask",
+    "15: Water Mask & Water SSR Reflections",
+};
+
+static void section_header(const char *title) {
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.68f, 0.86f, 1.00f, 1.00f), "%s", title);
+    ImGui::Separator();
+}
+
+static bool effect_row(const char *id, const char *label, int *on, int *val, int vmin, int vmax, const char *fmt) {
+    bool ch = false;
+    ImGui::PushID(id);
+    bool b = (*on != 0);
+    if (ImGui::Checkbox("##on", &b)) {
+        *on = b ? 1 : 0;
+        ch = true;
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!b);
+    if (ImGui::SliderInt(label, val, vmin, vmax, fmt)) {
+        ch = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    return ch;
+}
+
+extern "C" void tab_overhaul(float scale) {
+    (void)scale;
+    VkOverhaulCfg cfg;
+    VkOverhaulStats st;
+    vk_overhaul_get_cfg(&cfg);
+    vk_overhaul_get_stats(&st);
+
+    if (st.hook_active) {
+        ImGui::TextColored(
+            cfg.enabled ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.70f, 0.35f, 1.0f),
+            "Status: %s (AO %ux%u, SSSR %ux%u) | GPU: %.2f ms | GI 8MB: %s | SSSR: %s | INSERT",
+            cfg.enabled ? "ACTIVE" : "BYPASSED",
+            st.ao_w, st.ao_h, st.ssr_w, st.ssr_h, st.gpu_ms,
+            st.gi_active ? "ON" : "OFF",
+            st.ssr_active ? "ON" : "OFF");
+    } else {
+        ImGui::TextDisabled("Status: Waiting for 3D G-Buffer...  |  Live A/B Hotkey: INSERT");
+    }
+    ImGui::Separator();
+
+    bool changed = false;
+    bool en = cfg.enabled != 0;
+    if (ImGui::Checkbox("Enable Graphics Overhaul (Live A/B: INSERT)", &en)) {
+        cfg.enabled = en ? 1 : 0;
+        changed = true;
+    }
+
+    ImGui::BeginDisabled(!en);
+
+    ImGui::Spacing();
+    ImGui::Text("Preset:");
+    for (int i = 0; i < 5; i++) {
+        ImGui::SameLine();
+        if (ImGui::RadioButton(kPresetNames[i], cfg.preset == i)) {
+            vk_overhaul_apply_preset(i, 1);
+            ImGui::EndDisabled();
+            return;
+        }
+    }
+    int p_idx = (cfg.preset >= 0 && cfg.preset < 5) ? cfg.preset : 2;
+    ImGui::TextDisabled("%s", kPresetDescs[p_idx]);
+
+    // --- Section 1: Lighting & Global Illumination ---
+    section_header("Lighting & Global Illumination");
+    if (effect_row("ao",   "XeGTAO Ambient Occlusion", &cfg.ao_on,   &cfg.ao_strength,   0, 100, "%d%%")) changed = true;
+    ImGui::Indent(28.0f);
+    ImGui::BeginDisabled(cfg.ao_on == 0);
+    if (ImGui::SliderInt("XeGTAO Radius", &cfg.ao_radius_cm, 40, 200, "%d cm")) changed = true;
+    ImGui::EndDisabled();
+    ImGui::Unindent(28.0f);
+    if (effect_row("ssil", "SSIL Colored Bounce",      &cfg.ssil_on, &cfg.ssil_strength, 0, 130, "%d%%")) changed = true;
+    if (effect_row("gi",   "World-Space GI Cache",     &cfg.gi_on,   &cfg.gi_strength,   0, 130, "%d%%")) changed = true;
+    {
+        bool vfx = cfg.vfx_on != 0;
+        if (ImGui::Checkbox("Dynamic VFX Lighting (Fire, Spells & Sparks GI)", &vfx)) {
+            cfg.vfx_on = vfx ? 1 : 0;
+            changed = true;
+        }
+    }
+
+    // --- Section 2: Reflections & Surfaces ---
+    section_header("Reflections & Surfaces");
+    if (effect_row("ssr",   "Stochastic SSR",         &cfg.ssr_on,   &cfg.ssr_strength,   0, 120, "%d%%")) changed = true;
+    if (effect_row("water", "Water Planar SSR",       &cfg.water_on, &cfg.water_strength, 0, 100, "%d%%")) changed = true;
+    if (effect_row("wet",   "Wet Surface Polish",     &cfg.wet_on,   &cfg.wet_strength,   0, 100, "%d%%")) changed = true;
+    if (effect_row("skin",  "Character Skin Scatter", &cfg.skin_on,  &cfg.skin_strength,  0, 100, "%d%%")) changed = true;
+
+    // --- Section 3: Atmosphere & Post-Processing ---
+    section_header("Atmosphere & Post-Processing");
+    if (effect_row("fog", "Volumetric Fog & Shafts", &cfg.fog_on, &cfg.fog_strength, 0, 100, "%d%%")) changed = true;
+    if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
+    {
+        float lod_f = (float)cfg.lod_bias_100 * 0.01f;
+        if (ImGui::SliderFloat("Texture Mip LOD Bias (next start)", &lod_f, -1.00f, 0.00f, "%.2f")) {
+            cfg.lod_bias_100 = (int)(lod_f * 100.0f - (lod_f < 0 ? 0.5f : -0.5f));
+            changed = true;
+        }
+    }
+
+    ImGui::EndDisabled();
+
+    // --- Section 4: Diagnostics & Maintenance (Collapsible) ---
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Diagnostics & Maintenance")) {
+        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 16)) {
+            vk_overhaul_set_cfg(&cfg, 0); // don't persist debug view to totk.ini
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Reset Defaults (Ultra)")) {
+            vk_overhaul_reset_defaults(1);
+            return;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear GI Cache")) {
+            vk_overhaul_clear_gi_cache();
+        }
+    }
+
+    if (changed) {
+        vk_overhaul_set_cfg(&cfg, 1);
+    }
+}

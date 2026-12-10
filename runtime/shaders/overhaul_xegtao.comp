@@ -1,0 +1,376 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// Clean-room MIT Compute Visibility-Bitmask XeGTAO + SSIL Colored Indirect Bounce
+// FF13 (WhiteRecomp-Overhaul) optimized: 16x16 workgroup, 24x24 LDS tile, view-space slope depth bias,
+// half-res Balanced (3x6) and full-res Ultra (2x6 IGN-rotated) / Max (3x7) preset scaling.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D lin_depth;            // R32F linear depth (view_dist / far)
+layout(binding = 1) uniform sampler2D scene_in;             // B10G11R11 linear HDR lit scene color
+layout(binding = 2, rgba16f) uniform writeonly image2D ao_ssil_out; // rgb = SSIL + GI bounce, a = XeGTAO [0..1]
+layout(binding = 3, std430) readonly buffer GiHashGrid {
+    uvec4 cells[]; // .x = checksum|1, .y = packHalf2x16(rad.rg), .z = packHalf2x16(rad.b, conf), .w = lastFrame
+} gi;
+layout(binding = 4, std140) uniform GiCam {
+    vec4 cam_right;   // xyz = right, w = base_cell_size (0.35)
+    vec4 cam_up;      // xyz = up,    w = gi_strength (0..1.5)
+    vec4 cam_back;    // xyz = back,  w = 0.0
+    vec4 cam_pos;     // xyz = world cam_pos, w = 0.0
+    vec4 proj_info;   // x = proj_x, y = proj_y, z = far_plane, w = 0.0
+    uvec4 meta;       // x = frame_idx, y = cam_valid, z = has_gbuf1, w = flags
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;
+} gi_ubo;
+layout(binding = 5) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
+
+layout(push_constant) uniform Params {
+    vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_radius_m
+    vec4 cfg;    // x: ao_strength, y: ssil_strength, z: frame_phase, w: quality (0=Bal half-res, 1=Ultra, 2=Max)
+    vec4 size;   // x: ao_w, y: ao_h, z: 1/ao_w, w: 1/ao_h
+    vec4 extra;  // x: full_w, y: full_h, z: ao_scale (1 or 2), w: 0
+} pc;
+
+shared float s_depth[24][24];
+shared uint  s_color_pk[24][24];
+shared uint  s_g3_pk[24][24];
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
+}
+
+ivec2 snap_full_px(ivec2 px) {
+    int scale = int(pc.extra.z + 0.5);
+    return clamp(px * scale, ivec2(0), ivec2(pc.extra.xy) - 1);
+}
+
+vec2 snapped_uv(ivec2 px) {
+    return (vec2(snap_full_px(px)) + 0.5) / pc.extra.xy;
+}
+
+float load_depth_px(ivec2 px) {
+    float d = texelFetch(lin_depth, snap_full_px(px), 0).x;
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+uint load_color_pk(ivec2 px) {
+    vec3 c = max(texelFetch(scene_in, snap_full_px(px), 0).rgb, vec3(0.0));
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (l > 3.5) c *= (3.5 / l);
+    return packUnorm4x8(vec4(c / (vec3(1.0) + c), 0.0));
+}
+
+vec3 unpack_color(uint pk) {
+    vec3 u = unpackUnorm4x8(pk).rgb;
+    return u / max(vec3(1.0) - u, vec3(0.05));
+}
+
+vec3 normal_from_lds(ivec2 lp, ivec2 px, vec3 p) {
+    float zl = s_depth[lp.y][lp.x - 1];
+    float zr = s_depth[lp.y][lp.x + 1];
+    float zd = s_depth[lp.y - 1][lp.x];
+    float zu = s_depth[lp.y + 1][lp.x];
+
+    vec3 pl = view_pos(snapped_uv(px + ivec2(-1, 0)), zl);
+    vec3 pr = view_pos(snapped_uv(px + ivec2( 1, 0)), zr);
+    vec3 pd = view_pos(snapped_uv(px + ivec2(0, -1)), zd);
+    vec3 pu = view_pos(snapped_uv(px + ivec2(0,  1)), zu);
+
+    vec3 dx = (abs(zr - (-p.z)) < abs((-p.z) - zl)) ? (pr - p) : (p - pl);
+    vec3 dy = (abs(zu - (-p.z)) < abs((-p.z) - zd)) ? (pu - p) : (p - pd);
+    vec3 n = cross(dx, dy);
+    float len2 = dot(n, n);
+    if (len2 < 1e-12) return vec3(0.0, 0.0, 1.0);
+    n *= inversesqrt(len2);
+    return dot(n, p) > 0.0 ? -n : n;
+}
+
+float fast_acos(float x) {
+    float ax = clamp(abs(x), 0.0, 1.0);
+    float r = (-0.156583 * ax + 1.570796) * sqrt(1.0 - ax);
+    return x >= 0.0 ? r : (3.14159265 - r);
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+const uint GI_BUCKET_MASK = 524284u;
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+uint gi_pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint gi_lod_for_dist(float z) { return (z < 12.0) ? 0u : ((z < 28.0) ? 1u : 2u); }
+float gi_cell_size(uint lod)  { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                          (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint gi_face_bucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint face = gi_face_bucket(faceDir);
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, face, lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
+            }
+        }
+    }
+    return vec4(0.0);
+}
+
+vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {
+    uint lod = gi_lod_for_dist(z);
+    float cellSize = gi_cell_size(lod);
+    uint frame = gi_ubo.meta.x;
+    vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+    vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+    vec3 upRef = (abs(nW.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tW = normalize(cross(upRef, nW));
+    vec3 bW = cross(nW, tW);
+    float ang = noise_a * 6.2831853;
+    vec3 rotT = tW * cos(ang) + bW * sin(ang);
+    vec3 jitter = (tW * (noise_a - 0.5) + bW * (noise_r - 0.5)) * (0.85 * cellSize);
+
+    // Probe 1: opposing ceiling/overhang/wall facing -nW
+    vec4 hitOpp = gi_lookup(wPos + nW * (cellSize * (0.95 + noise_r * 0.65)) + jitter, -nW, lod, frame);
+    // Probe 2 & 3: opposing tangent-hemisphere reflectors facing -dirA / -dirB (never self-sample own face bucket)
+    vec3 dirA = normalize(nW * 0.55 + rotT * 0.835);
+    vec3 dirB = normalize(nW * 0.55 - rotT * 0.835);
+    vec4 hitA = gi_lookup(wPos + dirA * (cellSize * (1.15 + noise_r * 1.25)) + jitter * 0.5, -dirA, lod, frame);
+    vec4 hitB = gi_lookup(wPos + dirB * (cellSize * (1.15 + (1.0 - noise_r) * 1.25)) - jitter * 0.5, -dirB, lod, frame);
+    float wA = max(dot(nW, dirA), 0.25);
+    float wB = max(dot(nW, dirB), 0.25);
+    if (hitA.a <= 0.001 && nW.y < 0.70) {
+        hitA = gi_lookup(wPos + rotT * (cellSize * 1.0) - vec3(0.0, cellSize * (0.6 + noise_r * 0.8), 0.0), vec3(0.0, 1.0, 0.0), lod, frame);
+        wA = 0.45;
+    }
+    return (hitOpp.rgb * hitOpp.a + hitA.rgb * (hitA.a * wA) + hitB.rgb * (hitB.a * wB)) * (1.0 / 3.0);
+}
+
+void main() {
+    bool have_g3 = ((gi_ubo.meta.w & 2u) != 0u);
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(4);
+    uint tid = gl_LocalInvocationIndex;
+    for (uint i = tid; i < 576u; i += 256u) {
+        ivec2 l = ivec2(int(i % 24u), int(i / 24u));
+        ivec2 g = wg_base + l;
+        s_depth[l.y][l.x] = load_depth_px(g);
+        s_color_pk[l.y][l.x] = load_color_pk(g);
+        s_g3_pk[l.y][l.x] = have_g3 ? packUnorm4x8(texelFetch(gbuf3, snap_full_px(g), 0)) : 0u;
+    }
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    bool valid = (px.x < int(pc.size.x) && px.y < int(pc.size.y));
+    ivec2 lp = ivec2(gl_LocalInvocationID.xy) + ivec2(4);
+    float z = s_depth[lp.y][lp.x];
+    bool is_sky = !valid || (z <= 0.01 || z >= pc.proj.z * 0.995);
+
+    vec3 p = vec3(0.0);
+    vec3 n = vec3(0.0, 0.0, 1.0);
+    float ao = 1.0;
+    vec3 ssil = vec3(0.0);
+    float noise_a = ign(vec2(px) + vec2(pc.cfg.z * 5.588238, pc.cfg.z * 11.17647));
+    float noise_r = ign(vec2(px.yx) + vec2(17.0, 31.0) + vec2(pc.cfg.z * 7.31, pc.cfg.z * 3.17));
+
+    if (!is_sky) {
+        vec2 uv = snapped_uv(px);
+        p = view_pos(uv, z);
+        vec3 v = normalize(-p);
+        if (have_g3) {
+            vec4 g3 = unpackUnorm4x8(s_g3_pk[lp.y][lp.x]);
+            if (g3.r + g3.g + g3.b > 1e-4) {
+                n = decode_totk_normal(g3);
+                if (dot(n, v) < -0.1) n = normal_from_lds(lp, px, p);
+            } else {
+                n = normal_from_lds(lp, px, p);
+            }
+        } else {
+            n = normal_from_lds(lp, px, p);
+        }
+        // View-space surface bias: nudge slightly in front of surface to prevent flat-surface self-occlusion/self-bounce moire
+        p += n * (0.002 * z) + v * (0.0005 * z);
+
+        float radius_m = pc.proj.w;
+        float screen_r = clamp((radius_m * pc.proj.x * 0.5 * pc.size.x) / max(z, 0.25), 3.0, 44.0);
+        float falloff_start = radius_m * 0.25;
+        float falloff_inv = 1.0 / max(radius_m - falloff_start, 0.05);
+
+        int q = int(pc.cfg.w + 0.5);
+        int num_slices = (q == 1) ? 2 : 3;
+        int num_steps  = (q == 2) ? 7 : ((q == 1) ? 4 : 6);
+
+        float ao_sum = 0.0;
+        float ao_w_sum = 0.0;
+        f16vec3 ssil_sum = f16vec3(0.0hf);
+
+        for (int s = 0; s < num_slices; s++) {
+            float phi = (float(s) + noise_a) * (3.14159265 / float(num_slices));
+            vec2 dir = vec2(cos(phi), sin(phi));
+            vec3 slice_dir = vec3(dir.x, -dir.y, 0.0);
+            vec3 ortho_dir = slice_dir - dot(slice_dir, v) * v;
+            float ortho_len = length(ortho_dir);
+            if (ortho_len < 1e-5) continue;
+            vec3 t_dir = ortho_dir / ortho_len;
+            vec3 axis = cross(slice_dir, v);
+            float axis_len = length(axis);
+            if (axis_len < 1e-5) continue;
+            axis /= axis_len;
+            vec3 proj_n = n - axis * dot(n, axis);
+            float proj_n_len = length(proj_n);
+            if (proj_n_len < 1e-5) continue;
+            float n_angle = atan(dot(proj_n, t_dir), dot(proj_n, v));
+
+            uint vis_mask = 0u;
+
+            for (int side = 0; side < 2; side++) {
+                float sgn = (side == 0) ? 1.0 : -1.0;
+                for (int st = 1; st <= num_steps; st++) {
+                    float frac = (float(st) - 0.5 + (noise_r - 0.5) * 0.5) / float(num_steps);
+                    float pix_off = max(1.0, frac * frac * screen_r);
+                    ivec2 spx = px + ivec2(round(dir * (sgn * pix_off)));
+                    if (spx.x < 0 || spx.y < 0 || spx.x >= int(pc.size.x) || spx.y >= int(pc.size.y)) break;
+
+                    ivec2 slp = spx - wg_base;
+                    bool in_lds = (slp.x >= 0 && slp.x < 24 && slp.y >= 0 && slp.y < 24);
+                    float sz = in_lds ? s_depth[slp.y][slp.x] : load_depth_px(spx);
+                    if (sz <= 0.01 || sz >= pc.proj.z * 0.995) continue;
+
+                    vec3 sp = view_pos(snapped_uv(spx), sz);
+                    vec3 delta = sp - p;
+                    float dist = length(delta);
+                    if (dist < 0.02 || dist > radius_m * 1.5) continue;
+
+                    vec3 h_dir = delta / dist;
+                    float falloff = clamp(1.0 - (dist - falloff_start) * falloff_inv, 0.0, 1.0);
+                    if (falloff <= 0.0) continue;
+
+                    float thickness = 0.25 + z * 0.015;
+                    vec3 back_delta = delta - v * thickness;
+                    float front_a = fast_acos(clamp(dot(h_dir, v), -1.0, 1.0));
+                    float back_a  = fast_acos(clamp(dot(normalize(back_delta), v), -1.0, 1.0));
+
+                    float a0 = (side == 0) ? (front_a - n_angle) : (-back_a - n_angle);
+                    float a1 = (side == 0) ? (back_a  - n_angle) : (-front_a - n_angle);
+                    float lo = clamp(min(a0, a1) / 3.14159265 + 0.5, 0.0, 1.0);
+                    float hi = clamp(max(a0, a1) / 3.14159265 + 0.5, 0.0, 1.0);
+
+                    uint b0 = uint(floor(lo * 32.0));
+                    uint b1 = uint(ceil(hi * 32.0));
+                    if (b1 > b0 && b0 < 32u) {
+                        uint cnt = min(b1 - b0, 32u - b0);
+                        uint seg = (cnt >= 32u) ? 0xFFFFFFFFu : (((1u << cnt) - 1u) << b0);
+                        uint newly_occ = seg & ~vis_mask;
+                        if (newly_occ != 0u) {
+                            vis_mask |= seg;
+                            float ndotl = max(dot(n, h_dir), 0.0);
+                            if (ndotl > 0.0) {
+                                float emit_face = 1.0;
+                                if (have_g3) {
+                                    vec4 sg3 = in_lds ? unpackUnorm4x8(s_g3_pk[slp.y][slp.x]) : texelFetch(gbuf3, snap_full_px(spx), 0);
+                                    if (sg3.r + sg3.g + sg3.b > 1e-4) {
+                                        vec3 sn = decode_totk_normal(sg3);
+                                        emit_face = smoothstep(0.02, 0.25, dot(sn, -h_dir));
+                                    }
+                                }
+                                if (emit_face > 0.001) {
+                                    uint sc_pk = in_lds ? s_color_pk[slp.y][slp.x] : load_color_pk(spx);
+                                    float sector_w = float(bitCount(newly_occ)) / 32.0;
+                                    ssil_sum += f16vec3(unpack_color(sc_pk)) * float16_t(ndotl * emit_face * sector_w * falloff);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ao_sum += proj_n_len * (1.0 - float(bitCount(vis_mask)) / 32.0);
+            ao_w_sum += proj_n_len;
+        }
+
+        ao = (ao_w_sum > 1e-4) ? clamp(ao_sum / ao_w_sum, 0.0, 1.0) : 1.0;
+        ssil = (vec3(ssil_sum) / float(num_slices)) * (pc.cfg.y * 0.75);
+    }
+
+    // 1x4 Intra-Warp Subgroup GI Cache Reuse with rotating leader (zero LDS, zero barrier, 1-cycle SHFL.IDX!)
+    bool want_gi = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
+    uint leader_off = (gi_ubo.meta.x + gl_LocalInvocationID.y) & 3u;
+    uint leader_lane = (gl_SubgroupInvocationID & ~3u) | leader_off;
+    bool is_leader = ((gl_LocalInvocationID.x & 3u) == leader_off);
+    vec2 gqid = vec2(float(gl_GlobalInvocationID.x >> 2u), float(gl_GlobalInvocationID.y));
+    float q_na = ign(gqid + vec2(pc.cfg.z * 5.588238, pc.cfg.z * 11.17647));
+    float q_nr = ign(gqid.yx + vec2(19.0, 37.0) + vec2(pc.cfg.z * 7.31, pc.cfg.z * 3.17));
+    vec3 gi_rad = vec3(0.0);
+    vec4 my_rad = vec4(0.0);
+    vec4 my_nz = vec4(0.0, 0.0, 1.0, 0.0);
+
+    if (is_leader && !is_sky && want_gi && z < 68.0) {
+        gi_rad = eval_gi_cache(p, n, z, q_na, q_nr);
+        my_rad = vec4(gi_rad, 1.0);
+        my_nz = vec4(n, z);
+    }
+    // Uniform control flow across all 4 lanes of each horizontal quad
+    vec4 ref_rad = subgroupShuffle(my_rad, leader_lane);
+    vec4 ref_nz = subgroupShuffle(my_nz, leader_lane);
+
+    if (!is_sky && want_gi && z < 68.0) {
+        if (!is_leader) {
+            if (ref_rad.a > 0.5 && abs(z - ref_nz.w) < max(0.08, z * 0.04) && dot(n, ref_nz.xyz) > 0.85) {
+                gi_rad = ref_rad.rgb;
+            } else {
+                gi_rad = eval_gi_cache(p, n, z, noise_a, noise_r);
+            }
+        }
+        float gl = dot(gi_rad, vec3(0.2126, 0.7152, 0.0722));
+        if (gl > 1e-4) {
+            gi_rad = max(mix(vec3(gl), gi_rad, 1.18), vec3(0.0));
+            float dist_fade = 1.0 - smoothstep(48.0, 68.0, z);
+            ssil += gi_rad * (gi_ubo.cam_up.w * 1.15 * (0.35 + 0.65 * ao) * dist_fade);
+        }
+    }
+
+    if (valid) {
+        imageStore(ao_ssil_out, px, is_sky ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(max(ssil, vec3(0.0)), ao));
+    }
+}

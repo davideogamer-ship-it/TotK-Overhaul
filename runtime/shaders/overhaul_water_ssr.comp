@@ -1,0 +1,480 @@
+#version 450
+// Clean-room MIT Full-Resolution Pre-DLAA Water Screen-Space Reflections (overhaul_water_ssr.comp)
+// Phase 9: Jitter-exact camera unprojection/reprojection, calm world-space band-limited capillary ripples,
+// deterministic 5-mip RG32F Min/Max Hi-Z DDA raymarching (leaps over both empty sky and foreground occluders),
+// post-bisection hit validation, 45 cm wave-safe anti-self-water guard, and signed hit-distance meta output.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D d32_depth;
+layout(binding = 1) uniform sampler2D lin_depth;
+layout(binding = 2) uniform sampler2D scene_in;
+layout(binding = 3) uniform sampler2D gbuf3;
+layout(binding = 4) uniform sampler2D gbuf0;
+layout(binding = 5, rgba16f) uniform writeonly image2D water_out;
+layout(binding = 6, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+layout(binding = 7, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;   // x = water_strength, y = debug_view
+    vec4 sun_dir;
+    vec4 env_tint;
+} gi_ubo;
+layout(binding = 8) uniform sampler2D hiz_pyr;
+layout(binding = 9, r16f) uniform writeonly image2D water_meta_out;
+layout(binding = 10, std430) writeonly buffer WaterProbe {
+    float data[];
+} wprobe;
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
+    vec4 full;  // x: full_w, y: full_h, z: frame_phase, w: 0
+    vec4 pad2;  // x: jitter_uv.x, y: jitter_uv.y, z: wave_t_sec, w: 0
+    vec4 pad3;  // x: hiz_w0, y: hiz_h0, z: 0, w: 0
+} pc;
+
+const uint GI_BUCKET_MASK = 524284u;
+const uint GI_TTL_FRAMES = 1200u;
+const uint GI_VFX_TTL_FRAMES = 12u;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float lin_to_z(float d) {
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+float linearize_d32(float d) {
+    float z_ndc = d * 2.0 - 1.0;
+    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
+    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
+    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
+    return clamp(z, 0.05, gi_ubo.proj_info.z);
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 u = uv - pc.pad2.xy;
+    vec2 ndc = u * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+vec2 project_uv(vec3 vp) {
+    float iz = 1.0 / max(-vp.z, 1e-4);
+    vec2 ndc = vec2(vp.x * gi_ubo.proj_info.x * iz, -vp.y * gi_ubo.proj_info.y * iz);
+    return ndc * 0.5 + 0.5 + pc.pad2.xy;
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+uint gi_pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float gi_cell_size(uint lod) { return (lod == 0u) ? 0.35 : ((lod == 1u) ? 0.70 : 1.40); }
+
+uint gi_hash_cell(ivec3 c, uint face, uint lod, out uint checksum) {
+    uint h1 = gi_pcg_hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u ^
+                          (face * 2654435761u) ^ (lod * 2246822519u));
+    uint h2 = gi_pcg_hash(h1 ^ (uint(c.z) * 1664525u + uint(c.x) * 1013904223u + face * 374761393u + lod * 3266489917u));
+    checksum = h2 | 1u;
+    return h1 & GI_BUCKET_MASK;
+}
+
+uint gi_face_bucket(vec3 nW) {
+    vec3 a = abs(nW);
+    if (a.x >= a.y && a.x >= a.z) return (nW.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (nW.y >= 0.0) ? 2u : 3u;
+    return (nW.z >= 0.0) ? 4u : 5u;
+}
+
+vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
+            }
+        }
+    }
+    return vec4(0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 full_max = ivec2(pc.full.xy) - 1;
+    if (px.x > full_max.x || px.y > full_max.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+
+    float d_lin = texelFetch(lin_depth, px, 0).x;
+    float z_opaque = lin_to_z(d_lin);
+    float d32 = texelFetch(d32_depth, px, 0).x;
+    float z_scene = linearize_d32(d32);
+
+    // Fast sky early-out before touching gbuf0/gbuf3
+    if (z_scene >= 240.0 && (d_lin <= 0.0 || d_lin >= 0.995 || z_opaque >= 240.0)) {
+        imageStore(water_out, px, vec4(0.0));
+        imageStore(water_meta_out, px, vec4(0.0));
+        return;
+    }
+
+    // Dual water detection:
+    // (1) Transparent water writing D32F in front of opaque pond bed (min-gradient normal check avoids edge dropouts),
+    // (2) G-buffer flat water (decoupled 6-bit roughness r6 >= 58, g3.a > 0.90, terrain class, n3W.y > 0.86).
+    bool is_trans_water = false;
+    if (z_scene > 0.15 && z_scene < 240.0 && z_scene < z_opaque - 0.008) {
+        vec3 pC = view_pos(uv, z_scene);
+        ivec2 pxL = clamp(px - ivec2(1, 0), ivec2(0), full_max);
+        ivec2 pxR = clamp(px + ivec2(1, 0), ivec2(0), full_max);
+        ivec2 pxU = clamp(px - ivec2(0, 1), ivec2(0), full_max);
+        ivec2 pxD = clamp(px + ivec2(0, 1), ivec2(0), full_max);
+        float zL = linearize_d32(texelFetch(d32_depth, pxL, 0).x);
+        float zR = linearize_d32(texelFetch(d32_depth, pxR, 0).x);
+        float zU = linearize_d32(texelFetch(d32_depth, pxU, 0).x);
+        float zD = linearize_d32(texelFetch(d32_depth, pxD, 0).x);
+        vec3 dx = (abs(zR - z_scene) < abs(z_scene - zL))
+            ? (view_pos((vec2(pxR) + 0.5) * pc.size.zw, zR) - pC)
+            : (pC - view_pos((vec2(pxL) + 0.5) * pc.size.zw, zL));
+        vec3 dy = (abs(zD - z_scene) < abs(z_scene - zU))
+            ? (view_pos((vec2(pxD) + 0.5) * pc.size.zw, zD) - pC)
+            : (pC - view_pos((vec2(pxU) + 0.5) * pc.size.zw, zU));
+        vec3 nD = cross(dx, dy);
+        float l2 = dot(nD, nD);
+        if (l2 > 1e-12) {
+            nD *= inversesqrt(l2);
+            if (dot(nD, pC) > 0.0) nD = -nD;
+            vec3 nDW = normalize(gi_ubo.cam_right.xyz * nD.x + gi_ubo.cam_up.xyz * nD.y + gi_ubo.cam_back.xyz * nD.z);
+            is_trans_water = (nDW.y > 0.65);
+        }
+    }
+
+    bool is_gbuf_water = false;
+    bool have_g3 = ((gi_ubo.meta.w & 2u) != 0u);
+    if (!is_trans_water && have_g3 && d_lin > 0.0 && d_lin < 0.995 && z_opaque < 240.0) {
+        vec4 g3 = texelFetch(gbuf3, px, 0);
+        if (g3.a > 0.90) {
+            float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).g : 0.0;
+            uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+            if (obj_class < 0.08 && (b >> 2u) >= 58u) {
+                vec3 n3 = decode_totk_normal(g3);
+                vec3 n3W = normalize(gi_ubo.cam_right.xyz * n3.x + gi_ubo.cam_up.xyz * n3.y + gi_ubo.cam_back.xyz * n3.z);
+                is_gbuf_water = (n3W.y > 0.86);
+            }
+        }
+    }
+
+    int probe_idx = -1;
+    if (pc.pad3.z >= 0.0) {
+        ivec2 p0_xy = ivec2(int(pc.size.x * 0.25), int(pc.size.y * 0.45));
+        ivec2 p1_xy = ivec2(int(pc.size.x * 0.72), int(pc.size.y * 0.55));
+        if (px == p0_xy) probe_idx = 0;
+        else if (px == p1_xy) probe_idx = 1;
+    }
+
+    if (!is_trans_water && !is_gbuf_water) {
+        if (probe_idx >= 0) {
+            int pb = (int(pc.pad3.z + 0.5) * 2 + probe_idx) * 10;
+            wprobe.data[pb + 0] = 0.0;
+            wprobe.data[pb + 1] = z_scene;
+            wprobe.data[pb + 2] = z_opaque;
+            wprobe.data[pb + 3] = 0.0;
+            wprobe.data[pb + 4] = 0.0;
+            wprobe.data[pb + 5] = 0.0;
+            wprobe.data[pb + 6] = 0.0;
+            wprobe.data[pb + 7] = 0.0;
+            wprobe.data[pb + 8] = 0.0;
+            wprobe.data[pb + 9] = 0.0;
+        }
+        imageStore(water_out, px, vec4(0.0));
+        imageStore(water_meta_out, px, vec4(0.0));
+        return;
+    }
+
+    float z_w = z_scene;
+    vec3 p = view_pos(uv, z_w);
+    vec3 v = normalize(-p);
+    vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+    vec3 nV_flat = normalize(vec3(gi_ubo.cam_right.y, gi_ubo.cam_up.y, gi_ubo.cam_back.y));
+
+    // Pure planar horizontal mirror normal (0, 1, 0): TotK's own water pass provides surface ripples/caustics,
+    // keeping SSR rays 100% bounce-free both when still and during camera movement.
+    vec3 R = reflect(-v, nV_flat);
+    // Clamp reflected world Y slightly above horizontal so ripples never shoot rays down into the pond
+    vec3 rW = normalize(gi_ubo.cam_right.xyz * R.x + gi_ubo.cam_up.xyz * R.y + gi_ubo.cam_back.xyz * R.z);
+    if (rW.y < 0.015) {
+        rW = normalize(vec3(rW.x, 0.015, rW.z));
+        R = normalize(vec3(dot(rW, gi_ubo.cam_right.xyz), dot(rW, gi_ubo.cam_up.xyz), dot(rW, gi_ubo.cam_back.xyz)));
+    }
+    if (dot(R, nV_flat) <= 0.005) {
+        imageStore(water_out, px, vec4(0.0));
+        imageStore(water_meta_out, px, vec4(0.0));
+        return;
+    }
+
+    // Tight waterline origin (1.5 cm) so Link's feet/waist connect flush to his reflection with zero detachment gap
+    vec3 p0 = p + nV_flat * (0.015 + z_w * 0.0012);
+    float max_dist = min(gi_ubo.proj_info.z * 0.95, 10000.0);
+    if (R.z > 0.001) {
+        float t_near = (-0.20 - p0.z) / R.z;
+        if (t_near <= 0.05) {
+            imageStore(water_out, px, vec4(0.0));
+            imageStore(water_meta_out, px, vec4(0.0));
+            return;
+        }
+        max_dist = min(max_dist, t_near);
+    }
+    vec3 p1 = p0 + R * max_dist;
+    vec2 uv0 = project_uv(p0);
+    vec2 uv1 = project_uv(p1);
+    float invZ0 = 1.0 / max(-p0.z, 0.05);
+    float invZ1 = 1.0 / max(-p1.z, 0.05);
+
+    vec2 duv = uv1 - uv0;
+    float t_clip = 1.0;
+    if (duv.x >  1e-5) t_clip = min(t_clip, (0.999 - uv0.x) / duv.x);
+    if (duv.x < -1e-5) t_clip = min(t_clip, (0.001 - uv0.x) / duv.x);
+    if (duv.y >  1e-5) t_clip = min(t_clip, (0.999 - uv0.y) / duv.y);
+    if (duv.y < -1e-5) t_clip = min(t_clip, (0.001 - uv0.y) / duv.y);
+    t_clip = clamp(t_clip, 0.0, 1.0);
+    vec2 uv_end = mix(uv0, uv1, t_clip);
+    float invZ_end = mix(invZ0, invZ1, t_clip);
+
+    vec2 P0 = uv0 * pc.full.xy;
+    vec2 P1 = uv_end * pc.full.xy;
+    vec2 dP = P1 - P0;
+    float ray_pix_len = length(dP);
+
+    bool hit = false;
+    bool hit_is_char = false;
+    bool have_g0 = ((gi_ubo.meta.w & 1u) != 0u);
+    vec2 hit_uv = vec2(0.0);
+    float hit_z = 0.0;
+    vec3 hit_w = vec3(0.0);
+    float t = 1.0;
+
+    // Deterministic 5-mip RG32F Min/Max Hi-Z DDA traversal (leaps over BOTH empty sky AND foreground occluders!)
+    if (ray_pix_len >= 1.0) {
+        t = clamp(1.25 / ray_pix_len, 0.0, 0.25);
+        float prev_t = t;
+        int level = 0;
+        int behind_run = 0;
+        ivec2 hiz_base = ivec2(pc.pad3.xy);
+        float eps_t = 0.02 / ray_pix_len;
+
+        for (int iter = 0; iter < 96 && t < 1.0; iter++) {
+            float cell_sz = (level < 0) ? 1.0 : float(2 << level);
+            vec2 P = P0 + dP * t;
+            ivec2 cell = ivec2(floor(P / cell_sz));
+
+            float next_x = (dP.x > 0.0) ? (float(cell.x) + 1.0) * cell_sz : float(cell.x) * cell_sz;
+            float next_y = (dP.y > 0.0) ? (float(cell.y) + 1.0) * cell_sz : float(cell.y) * cell_sz;
+            float tx = (abs(dP.x) > 1e-5) ? (next_x - P0.x) / dP.x : 1e9;
+            float ty = (abs(dP.y) > 1e-5) ? (next_y - P0.y) / dP.y : 1e9;
+            float t_exit = clamp(min(min(tx, ty), 1.0), t, 1.0);
+            float t_next = t_exit + eps_t;
+
+            float rz_enter = 1.0 / mix(invZ0, invZ_end, t);
+            float rz_exit  = 1.0 / mix(invZ0, invZ_end, t_exit);
+            float rz_lo = min(rz_enter, rz_exit);
+            float rz_hi = max(rz_enter, rz_exit);
+
+            if (level >= 0) {
+                ivec2 mmax = max(hiz_base >> level, ivec2(1)) - 1;
+                vec2 cz_mm = texelFetch(hiz_pyr, clamp(cell, ivec2(0), mmax), level).xy;
+                if (rz_hi < cz_mm.x + 0.005 || rz_lo > cz_mm.y + 1.5) {
+                    prev_t = t;
+                    t = t_next;
+                    level = min(level + 1, 4);
+                    behind_run = 0;
+                } else {
+                    level -= 1;
+                }
+            } else {
+                ivec2 cpx = clamp(cell, ivec2(0), full_max);
+                float cz = linearize_d32(texelFetch(d32_depth, cpx, 0).x);
+                float min_dt = (iter >= 64) ? ((1.0 - t) / float(max(96 - iter, 1))) : 0.0;
+                if (rz_hi < cz - 0.01) {
+                    prev_t = t;
+                    t = max(t_next, t + min_dt);
+                    level = 0;
+                    behind_run = 0;
+                } else {
+                    bool is_sky = (cz >= gi_ubo.proj_info.z * 0.96);
+                    bool cand_char = !is_sky && have_g0 && (texelFetch(gbuf0, cpx, 0).g > 0.40);
+                    float max_thick = cand_char ? 0.38 : max(0.35 + cz * 0.035, abs(rz_exit - rz_enter) * 1.15);
+                    if (!is_sky && rz_lo <= cz + max_thick && rz_hi >= cz - 0.04) {
+                        float hit_t = t;
+                        bool valid_hit = true;
+                        if (behind_run > 2) {
+                            float lo = prev_t, hi = t;
+                            for (int b = 0; b < 4; b++) {
+                                float mid = 0.5 * (lo + hi);
+                                ivec2 mpx = clamp(ivec2(floor(P0 + dP * mid)), ivec2(0), full_max);
+                                float mrz = 1.0 / mix(invZ0, invZ_end, mid);
+                                float msz = linearize_d32(texelFetch(d32_depth, mpx, 0).x);
+                                float m_th = max(0.35 + msz * 0.035, 0.38);
+                                if (msz < gi_ubo.proj_info.z * 0.96 && mrz >= msz - 0.02 && mrz <= msz + m_th) hi = mid; else lo = mid;
+                            }
+                            hit_t = hi;
+                            cpx = clamp(ivec2(floor(P0 + dP * hit_t)), ivec2(0), full_max);
+                            cz = linearize_d32(texelFetch(d32_depth, cpx, 0).x);
+                            float hrz = 1.0 / mix(invZ0, invZ_end, hit_t);
+                            cand_char = have_g0 && (texelFetch(gbuf0, cpx, 0).g > 0.40);
+                            float v_thick = cand_char ? 0.38 : max(0.35 + cz * 0.035, 0.45);
+                            valid_hit = (cz < gi_ubo.proj_info.z * 0.96 && hrz >= cz - 0.04 && hrz <= cz + v_thick);
+                        } else if (abs(rz_exit - rz_enter) > 1e-4) {
+                            float alpha = clamp((cz - rz_enter) / (rz_exit - rz_enter), 0.0, 1.0);
+                            hit_t = mix(t, t_exit, alpha);
+                        }
+                        if (valid_hit) {
+                            vec2 cand_uv = (P0 + dP * hit_t) * pc.size.zw;
+                            float hz_op = lin_to_z(texelFetch(lin_depth, cpx, 0).x);
+                            vec3 hp = view_pos(cand_uv, cz);
+                            vec3 hw = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * hp.x + gi_ubo.cam_up.xyz * hp.y + gi_ubo.cam_back.xyz * hp.z;
+                            // 45 cm wave-safe anti-self-water guard prevents animated 3D lake waves from self-hitting at distance
+                            bool hit_is_water = (cz < hz_op - 0.008) && (hw.y < wPos.y + 0.45);
+                            if (!hit_is_water) {
+                                hit_uv = cand_uv;
+                                hit_z = cz;
+                                hit_w = hw;
+                                hit_is_char = cand_char;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        prev_t = t;
+                        t = max(t_next, t + min_dt);
+                        behind_run = 0;
+                    } else if (is_sky) {
+                        prev_t = t;
+                        t = max(t_next, t + min_dt);
+                        level = 0;
+                        behind_run = 0;
+                    } else {
+                        prev_t = t;
+                        behind_run++;
+                        float stride = (behind_run > 2) ? (min(float(behind_run), 6.0) / ray_pix_len) : (t_next - t);
+                        t += max(max(stride, eps_t), min_dt);
+                    }
+                }
+            }
+        }
+    }
+
+    vec3 refl = vec3(0.0);
+    float conf = 0.0;
+    if (hit) {
+        float edge_x = smoothstep(0.0, 0.06, min(hit_uv.x, 1.0 - hit_uv.x));
+        float edge_y = smoothstep(0.0, 0.08, hit_uv.y) * smoothstep(0.0, 0.06, 1.0 - hit_uv.y);
+        float edge_fade = edge_x * edge_y;
+        vec3 sc = max(textureLod(scene_in, hit_uv, 0.0).rgb, vec3(0.0));
+        if (hit_z > 30.0) {
+            vec2 dy = vec2(0.0, 0.50 * pc.size.w);
+            vec3 sc_u = max(textureLod(scene_in, clamp(hit_uv - dy, vec2(0.002), vec2(0.998)), 0.0).rgb, vec3(0.0));
+            vec3 sc_d = max(textureLod(scene_in, clamp(hit_uv + dy, vec2(0.002), vec2(0.998)), 0.0).rgb, vec3(0.0));
+            sc = sc * 0.50 + (sc_u + sc_d) * 0.25;
+        }
+        float l = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+        if (l > 5.5) sc *= (5.5 / l);
+        refl = sc;
+        conf = edge_fade;
+    } else if (t >= 0.999 && t_clip >= 0.999) {
+        float edge_ex = smoothstep(0.0, 0.06, min(uv_end.x, 1.0 - uv_end.x));
+        float edge_ey = smoothstep(0.0, 0.08, uv_end.y) * smoothstep(0.0, 0.06, 1.0 - uv_end.y);
+        float edge_fade_e = edge_ex * edge_ey;
+        if (edge_fade_e > 0.01) {
+            float sz_end = linearize_d32(textureLod(d32_depth, uv_end, 0.0).x);
+            if (sz_end >= gi_ubo.proj_info.z * 0.94) {
+                vec3 sky_c = max(textureLod(scene_in, uv_end, 0.0).rgb, vec3(0.0));
+                float l = dot(sky_c, vec3(0.2126, 0.7152, 0.0722));
+                if (l > 4.5) sky_c *= (4.5 / l);
+                refl = sky_c;
+                conf = 0.85 * edge_fade_e;
+            }
+        }
+    }
+
+    // Tier 2: Enclosed cave/interior GI ceiling fallback only
+    if (conf < 0.25 && gi_ubo.meta.y != 0u) {
+        float sky_thresh = gi_ubo.proj_info.z * 0.90;
+        bool is_enclosed =
+            (linearize_d32(textureLod(d32_depth, vec2(0.15, 0.02), 0.0).x) < sky_thresh) &&
+            (linearize_d32(textureLod(d32_depth, vec2(0.38, 0.02), 0.0).x) < sky_thresh) &&
+            (linearize_d32(textureLod(d32_depth, vec2(0.62, 0.02), 0.0).x) < sky_thresh) &&
+            (linearize_d32(textureLod(d32_depth, vec2(0.85, 0.02), 0.0).x) < sky_thresh);
+        if (is_enclosed) {
+            vec3 hRightRaw = vec3(gi_ubo.cam_right.x, 0.0, gi_ubo.cam_right.z);
+            float hrLen = length(hRightRaw);
+            vec3 hRight = (hrLen > 1e-4) ? (hRightRaw / hrLen) : vec3(1.0, 0.0, 0.0);
+            vec3 hFwd = cross(vec3(0.0, 1.0, 0.0), hRight);
+            float j1 = ign(vec2(px)) - 0.5;
+            float j2 = ign(vec2(px.yx) + vec2(17.3, 31.7)) - 0.5;
+            vec3 jit = (hRight * j1 + hFwd * j2) * 0.65;
+            vec4 fb0 = gi_lookup(wPos + rW * 3.5 + jit, -rW, 1u, gi_ubo.meta.x);
+            vec4 fb1 = gi_lookup(wPos + rW * 9.0 - jit * 1.5, -rW, 2u, gi_ubo.meta.x);
+            vec4 fb2 = gi_lookup(wPos + rW * 15.5 + jit * 2.0, -rW, 2u, gi_ubo.meta.x);
+            float w_tot = fb0.a + fb1.a + fb2.a;
+            vec3 fb_c = (fb0.rgb * fb0.a + fb1.rgb * fb1.a + fb2.rgb * fb2.a) / max(w_tot, 1e-4);
+            float fb_a = clamp(w_tot * (1.0 / 3.0), 0.0, 1.0);
+            if (fb_a > 0.01) {
+                refl = mix(fb_c, refl, conf);
+                conf = max(conf, fb_a * 0.42);
+            }
+        }
+    }
+
+    float hit_dist_out = 0.0;
+    if (hit) {
+        float hd = clamp(length(hit_w - wPos), 0.1, 2000.0);
+        hit_dist_out = hit_is_char ? -hd : hd;
+    } else if (conf > 0.05) {
+        hit_dist_out = 500.0;
+    }
+
+    if (probe_idx >= 0) {
+        int pb = (int(pc.pad3.z + 0.5) * 2 + probe_idx) * 10;
+        wprobe.data[pb + 0] = is_trans_water ? 1.0 : 2.0;
+        wprobe.data[pb + 1] = z_scene;
+        wprobe.data[pb + 2] = z_opaque;
+        wprobe.data[pb + 3] = wPos.y;
+        wprobe.data[pb + 4] = hit ? 1.0 : 0.0;
+        wprobe.data[pb + 5] = hit_uv.x;
+        wprobe.data[pb + 6] = hit_uv.y;
+        wprobe.data[pb + 7] = hit_z;
+        wprobe.data[pb + 8] = dot(refl, vec3(0.2126, 0.7152, 0.0722));
+        wprobe.data[pb + 9] = clamp(conf, 0.0, 1.0);
+    }
+
+    imageStore(water_out, px, vec4(max(refl, vec3(0.0)), clamp(conf, 0.0, 1.0)));
+    imageStore(water_meta_out, px, vec4(hit_dist_out, 0.0, 0.0, 0.0));
+}

@@ -1,0 +1,258 @@
+#version 450
+// Clean-room MIT Post-Particles VFX Direct-Light Scatter + Water & Glossy Wet-Stone VFX Reflections (overhaul_vfx_apply.comp)
+// Instant 1-cycle warp early-out when vfx_flag == 0u (~0.01 ms on normal scenes; ~0.18 ms when flames/beams/magic are active).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D vfx_in;   // Quarter-res RGBA16F isolated VFX (rgb = radiance, a = depth or 0 if sky-floating)
+layout(binding = 1) uniform sampler2D d32_depth;
+layout(binding = 2) uniform sampler2D lin_depth;
+layout(binding = 3) uniform sampler2D gbuf0;
+layout(binding = 4) uniform sampler2D gbuf1;
+layout(binding = 5) uniform sampler2D gbuf3;
+layout(binding = 6, r11f_g11f_b10f) uniform image2D scene;
+layout(binding = 7, std140) uniform GiCam {
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 cam_back;
+    vec4 cam_pos;
+    vec4 proj_info;
+    uvec4 meta;
+    vec4 prev_vp[4];
+    vec4 p5_cfg;      // x = ssr_strength, y = wet_strength, z = skin_strength, w = preset
+    vec4 proj_z;
+    vec4 proj_w;
+    vec4 p5_extra;    // x = water_strength, y = debug_view
+} gi_ubo;
+layout(binding = 8, std430) readonly buffer VfxFlag {
+    uvec4 flag;
+} vfx_flag;
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
+    vec4 cfg;   // x: water_strength, y: ssr_strength, z: ssil_gi_w, w: frame_phase
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float lin_to_z(float d) {
+    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+}
+
+float linearize_d32(float d) {
+    float z_ndc = d * 2.0 - 1.0;
+    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
+    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
+    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
+    return clamp(z, 0.05, gi_ubo.proj_info.z);
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+
+vec2 project_uv(vec3 vp) {
+    float iz = 1.0 / max(-vp.z, 1e-4);
+    vec2 ndc = vec2(vp.x * gi_ubo.proj_info.x * iz, -vp.y * gi_ubo.proj_info.y * iz);
+    return ndc * 0.5 + 0.5;
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, float wet_strength) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float r = clamp(float(b >> 2u) / 63.0, 0.06, 1.0);
+    if (obj_class < 0.08 && wet_strength > 0.001) {
+        float up_wet = smoothstep(0.25, 0.85, nW.y) * (0.45 + 0.55 * (1.0 - g3.a));
+        r = mix(r, max(r * 0.52, 0.14), wet_strength * up_wet);
+    }
+    return r;
+}
+
+void main() {
+    // Instant uniform warp early-out when no glowing particles/beams/flames exist on screen
+    if (vfx_flag.flag.x == 0u) return;
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    float d_lin = texelFetch(lin_depth, px, 0).x;
+    float z_opaque = lin_to_z(d_lin);
+    float z_scene = linearize_d32(texelFetch(d32_depth, px, 0).x);
+    bool is_sky_op = (d_lin <= 0.0 || d_lin >= 0.995);
+
+    bool have_g3 = ((gi_ubo.meta.w & 2u) != 0u);
+    vec4 g3 = have_g3 ? texelFetch(gbuf3, px, 0) : vec4(0.0);
+    float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, px, 0).g : 0.0;
+
+    bool is_water = (z_scene > 0.15 && z_scene < 240.0 && z_scene < z_opaque - 0.008);
+    if (!is_water && have_g3 && !is_sky_op && z_opaque < 240.0 && obj_class < 0.08 && g3.a > 0.90) {
+        uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+        if ((b >> 2u) >= 58u) {
+            vec3 n3 = decode_totk_normal(g3);
+            vec3 n3W = normalize(gi_ubo.cam_right.xyz * n3.x + gi_ubo.cam_up.xyz * n3.y + gi_ubo.cam_back.xyz * n3.z);
+            is_water = (n3W.y > 0.86);
+        }
+    }
+
+    if (is_sky_op && !is_water) return;
+
+    vec3 add_light = vec3(0.0);
+    float z_cur = is_water ? z_scene : z_opaque;
+    vec3 p = view_pos(uv, z_cur);
+    vec3 v = normalize(-p);
+    vec3 n = vec3(0.0, 0.0, 1.0);
+    vec3 nW = vec3(0.0, 1.0, 0.0);
+    float roughness = 1.0;
+
+    if (is_water) {
+        n = normalize(vec3(gi_ubo.cam_right.y, gi_ubo.cam_up.y, gi_ubo.cam_back.y));
+        nW = vec3(0.0, 1.0, 0.0);
+        roughness = 0.05;
+    } else if (have_g3 && (g3.r + g3.g + g3.b > 1e-4)) {
+        n = decode_totk_normal(g3);
+        nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+        roughness = decode_totk_roughness(g3, obj_class, nW, gi_ubo.p5_cfg.y);
+    }
+
+    float noise_a = ign(vec2(px) + vec2(pc.cfg.w * 5.588238, pc.cfg.w * 11.17647));
+
+    // --- Part A: Same-Frame Local VFX Direct-Light Scatter onto Nearby Geometry (Grass, Walls, Link) ---
+    if (!is_water && !is_sky_op && z_cur < 85.0 && pc.cfg.z > 0.001) {
+        float rad_scale = clamp(8.0 / max(z_cur, 2.0), 0.55, 1.45);
+        vec3 vfx_scatter = vec3(0.0);
+        float base_ang = noise_a * 6.2831853;
+        for (int i = 0; i < 8; i++) {
+            float ang = base_ang + float(i) * 2.3999632; // golden angle
+            float r_px = (6.0 + float(i) * 5.2) * rad_scale;
+            vec2 suv = uv + vec2(cos(ang), sin(ang)) * r_px * pc.size.zw;
+            if (suv.x < 0.002 || suv.x > 0.998 || suv.y < 0.002 || suv.y > 0.998) continue;
+            vec4 vt = textureLod(vfx_in, suv, 0.0);
+            if (vt.r + vt.g + vt.b < 0.02 || vt.a <= 0.01) continue;
+            vec3 vp = view_pos(suv, vt.a);
+            vec3 delta = vp - p;
+            float dist = length(delta);
+            if (dist < 0.05 || dist > 4.5) continue;
+            vec3 ldir = delta / dist;
+            float ndotl = clamp(dot(n, ldir) * 0.75 + 0.25, 0.0, 1.0);
+            float att = (1.0 - smoothstep(0.6, 4.5, dist)) / (1.0 + dist * dist * 0.6);
+            vfx_scatter += vt.rgb * (ndotl * att);
+        }
+        if (vfx_scatter.r + vfx_scatter.g + vfx_scatter.b > 1e-4) {
+            vec3 alb = (gi_ubo.meta.z != 0u) ? clamp(texelFetch(gbuf1, px, 0).rgb, vec3(0.06), vec3(0.95)) : vec3(0.45);
+            add_light += (vfx_scatter / 8.0) * alb * (1.35 * min(pc.cfg.z, 1.5));
+        }
+    }
+
+    // --- Part B: Post-Particle Water & Glossy Wet-Stone VFX Reflections (24-step L1-cached quarter-res march) ---
+    bool want_water_refl = is_water && (pc.cfg.x > 0.001);
+    bool want_gloss_refl = !is_water && have_g3 && (roughness < 0.55) && (pc.cfg.y > 0.001) && (z_cur < 75.0);
+    if (want_water_refl || want_gloss_refl) {
+        vec3 R = reflect(-v, n);
+        if (dot(R, n) > 0.01) {
+            vec3 p0 = p + n * (0.08 + z_cur * 0.005);
+            float max_dist = 120.0;
+            if (R.z > 0.001) {
+                float t_near = (-0.20 - p0.z) / R.z;
+                max_dist = (t_near > 0.05) ? min(max_dist, t_near) : 0.0;
+            }
+            if (max_dist > 0.1) {
+                vec3 p1 = p0 + R * max_dist;
+                vec2 uv0 = project_uv(p0);
+                vec2 uv1 = project_uv(p1);
+                float invZ0 = 1.0 / max(-p0.z, 0.05);
+                float invZ1 = 1.0 / max(-p1.z, 0.05);
+
+                vec2 duv = uv1 - uv0;
+                float t_clip = 1.0;
+                if (duv.x >  1e-5) t_clip = min(t_clip, (0.998 - uv0.x) / duv.x);
+                if (duv.x < -1e-5) t_clip = min(t_clip, (0.002 - uv0.x) / duv.x);
+                if (duv.y >  1e-5) t_clip = min(t_clip, (0.998 - uv0.y) / duv.y);
+                if (duv.y < -1e-5) t_clip = min(t_clip, (0.002 - uv0.y) / duv.y);
+                t_clip = clamp(t_clip, 0.0, 1.0);
+                vec2 uv_end = mix(uv0, uv1, t_clip);
+                float invZ_end = mix(invZ0, invZ1, t_clip);
+
+                vec3 vfx_refl = vec3(0.0);
+                float best_w = 0.0;
+                float far_z = gi_ubo.proj_info.z;
+                float vstep_y = pc.size.w * 2.5;
+                // Deterministic (jitter-free!) 48-step march + strict emitter depth + neighbor support (zero pillars/dots)
+                const int STEPS = 48;
+                for (int i = 1; i <= STEPS; i++) {
+                    float frac = (float(i) - 0.5) / float(STEPS);
+                    float s = mix(0.015, 1.0, pow(frac, 1.15));
+                    vec2 suv = mix(uv0, uv_end, s);
+                    float rz = 1.0 / mix(invZ0, invZ_end, s);
+                    vec4 vt = textureLod(vfx_in, suv, 0.0);
+                    float vl = vt.r + vt.g + vt.b;
+                    if (vl > 0.08 && vt.a > 0.15 && vt.a < 85.0) {
+                        float slab = clamp(vt.a * 0.035, 0.45, 2.2);
+                        bool z_ok = (rz > vt.a - 0.35 && rz < vt.a + slab);
+                        if (z_ok) {
+                            vec2 edge = min(suv, 1.0 - suv);
+                            float ef = smoothstep(0.0, 0.07, min(edge.x, edge.y));
+                            if (ef > 0.01) {
+                                // 3-tap vertical soft average + neighbor support rejects isolated 1-px dust motes
+                                vec3 vt_u = textureLod(vfx_in, clamp(suv - vec2(0.0, vstep_y), vec2(0.002), vec2(0.998)), 0.0).rgb;
+                                vec3 vt_d = textureLod(vfx_in, clamp(suv + vec2(0.0, vstep_y), vec2(0.002), vec2(0.998)), 0.0).rgb;
+                                vec3 smooth_v = vt.rgb * 0.50 + (vt_u + vt_d) * 0.25;
+                                float sl = dot(smooth_v, vec3(0.2126, 0.7152, 0.0722));
+                                float ul = dot(vt_u, vec3(0.2126, 0.7152, 0.0722));
+                                float dl2 = dot(vt_d, vec3(0.2126, 0.7152, 0.0722));
+                                if (sl > 0.14 && max(ul, dl2) > 0.06) {
+                                    float z_prox = 1.0 - smoothstep(0.0, slab, abs(rz - vt.a));
+                                    vfx_refl = min(smooth_v, vec3(2.2));
+                                    best_w = ef * z_prox;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Solid-occluder stop: prevent particles behind cliffs/ruins from bleeding through in water
+                    float sz_solid = linearize_d32(textureLod(d32_depth, suv, 0.0).x);
+                    if (sz_solid < far_z * 0.94 && rz > sz_solid + 0.85) break;
+                }
+                if (best_w > 0.01) {
+                    float ndotv = clamp(dot(n, v), 0.02, 1.0);
+                    if (want_water_refl) {
+                        float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+                        add_light += vfx_refl * (clamp(fresnel * 1.35 + 0.18, 0.14, 0.88) * pc.cfg.x * best_w);
+                    } else {
+                        float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+                        float gloss = (1.0 - roughness) * (1.0 - roughness);
+                        add_light += vfx_refl * (fresnel * gloss * pc.cfg.y * best_w * 0.65);
+                    }
+                }
+            }
+        }
+    }
+
+    if (add_light.r + add_light.g + add_light.b <= 1e-4) return;
+
+    vec4 cur = imageLoad(scene, px);
+    float luma = dot(cur.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float emissive_protect = smoothstep(0.9, 2.8, luma);
+    float foam_atten = 1.0;
+    if (is_water) {
+        float cmax = max(cur.r, max(cur.g, cur.b));
+        float cmin = min(cur.r, min(cur.g, cur.b));
+        float csat = (cmax - cmin) / max(cmax, 1e-4);
+        float foam_mask = smoothstep(0.65, 1.35, luma) * (1.0 - smoothstep(0.06, 0.18, csat));
+        foam_atten = 1.0 - foam_mask * 0.85;
+    }
+    vec3 out_c = cur.rgb + add_light * ((1.0 - 0.75 * emissive_protect) * foam_atten);
+    imageStore(scene, px, vec4(max(out_c, vec3(0.0)), cur.a));
+}
