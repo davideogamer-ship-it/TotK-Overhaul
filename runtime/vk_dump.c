@@ -875,6 +875,19 @@ static int open_logs(void) {
     return !passes_f || !images_f;
 }
 
+// Sweeps dump-dir files so a fresh dump never piles up on leftovers from earlier
+// ones (same or earlier session); directories are left alone.
+static int purge_cb(const char *name, int kind, uint64_t size, void *ctx) {
+    (void)size;
+    (void)ctx;
+    if (kind == PLAT_FS_FILE) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s", dir, name);
+        plat_fs_unlink(path);
+    }
+    return 1;
+}
+
 // Runtime arm for the F1 Overhaul tab's test button: dumps the frame `ahead` presents from now
 // (TOTK_DUMP_DIR, default "dump"), reusing the TOTK_DUMP machinery. Re-pressable: each call
 // restarts the logs; the dump disarms itself when its frame is presented.
@@ -883,6 +896,7 @@ void vk_dump_arm_next(int ahead) {
     plat_mutex_lock(&rec_lock);
     const char *d = cfg_get("TOTK_DUMP_DIR");
     snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
+    plat_fs_list(dir, purge_cb, NULL);   // start empty: earlier dumps never pile up
     log_from = 0;
     seq = 0;
     finished = 0;
@@ -921,6 +935,7 @@ void vk_dump_init(void) {
     const char *d = cfg_get("TOTK_DUMP_DIR");
     snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
     char path[600];
+    plat_fs_list(dir, purge_cb, NULL);   // start empty: earlier dumps never pile up
     if (open_logs()) rt_fatal("vk_dump: cannot write to %s", dir);
     const char *bf = cfg_get("TOTK_DUMP_BUF");
     if (bf && *bf) {
