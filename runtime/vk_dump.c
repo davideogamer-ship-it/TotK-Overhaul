@@ -49,6 +49,7 @@ static char dir[400];
 static FILE *passes_f, *images_f;
 static int seq, finished, copied;      // copied: passes and dispatches of the dump frame whose images were copied
 static int skip_runs, dump_ubo;        // TOTK_DUMP_SKIP_RUNS, TOTK_DUMP_UBO (vec4 per block, 0 for none)
+static int menu_mode;                  // test-button dump: skip _tm doubles and depth PNGs, stay under PNG_CAP
 static uint32_t want_tex[16][2];       // TOTK_DUMP_TEX: slot id and 0, or width and height
 static int nwant_tex;
 static uint64_t last_targets;          // targets_sig of the last render pass; 0 after a dispatch
@@ -240,7 +241,7 @@ static void write_images(const Job *j) {
         for (int c = 0; c < j->f->nc && c < 3; c++) m = fmaxf(m, fmaxf(fabsf(mx[c]), fabsf(mn[c])));
         scale = 1.f / m;
     }
-    for (int pass = 0; pass < (mode == M_FLOAT ? 2 : 1); pass++) {
+    for (int pass = 0; pass < (mode == M_FLOAT && !menu_mode ? 2 : 1); pass++) {
         for (uint64_t i = 0; i < n; i++) {
             const float *o = px + 4 * i;
             for (int c = 0; c < 3; c++) {
@@ -296,6 +297,7 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     else if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return "stencil only";
     uint64_t bytes = (uint64_t)w * h * d * f->bytes;
     uint64_t est = ((uint64_t)h * (1 + 4ull * w * d) + 128) * (mode_of(f) == M_FLOAT ? 2 : 1);
+    if (menu_mode && !strcmp(name, "td")) return "menu test: depth skipped";
     if ((uint64_t)png_bytes + est > PNG_CAP) return "PNG cap reached";
     if ((uint64_t)inflight + bytes > INFLIGHT_CAP) return "too many copies in flight";
     Job *j = calloc(1, sizeof *j);
@@ -897,6 +899,7 @@ void vk_dump_arm_next(int ahead) {
     const char *d = cfg_get("TOTK_DUMP_DIR");
     snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
     plat_fs_list(dir, purge_cb, NULL);   // start empty: earlier dumps never pile up
+    menu_mode = 1;
     log_from = 0;
     seq = 0;
     finished = 0;
