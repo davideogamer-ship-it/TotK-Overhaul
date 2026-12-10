@@ -37,6 +37,7 @@ layout(push_constant) uniform Params {
 shared float s_depth[24][24];
 shared uint  s_color_pk[24][24];
 shared uint  s_g3_pk[24][24];
+shared vec4  s_gi[24][24];   // gi contribution + z, for the 3x3 smoothing below
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -354,6 +355,8 @@ void main() {
     vec4 ref_rad = subgroupShuffle(my_rad, leader_lane);
     vec4 ref_nz = subgroupShuffle(my_nz, leader_lane);
 
+    bool gi_has = false;
+    float gi_fade = 0.0;
     if (!is_sky && want_gi && z < 68.0) {
         if (!is_leader) {
             if (ref_rad.a > 0.5 && abs(z - ref_nz.w) < max(0.08, z * 0.04) && dot(n, ref_nz.xyz) > 0.85) {
@@ -365,9 +368,30 @@ void main() {
         float gl = dot(gi_rad, vec3(0.2126, 0.7152, 0.0722));
         if (gl > 1e-4) {
             gi_rad = max(mix(vec3(gl), gi_rad, 1.18), vec3(0.0));
-            float dist_fade = 1.0 - smoothstep(48.0, 68.0, z);
-            ssil += gi_rad * (gi_ubo.cam_up.w * 1.15 * (0.35 + 0.65 * ao) * dist_fade);
+            gi_has = true;
+            gi_fade = 1.0 - smoothstep(48.0, 68.0, z);
         }
+    }
+    // 3x3 depth-weighted smoothing of the cache contribution. The 1x4 leader reuse
+    // copies one quad's hash-hit/miss verdict; on sparse coverage (animated meshes)
+    // the alternating verdicts read as a stipple lattice on the character. Averaging
+    // neighbours breaks the pattern while leaving converged static world untouched.
+    s_gi[lp.y][lp.x] = gi_has ? vec4(gi_rad, z) : vec4(0.0);
+    barrier();
+    if (gi_has) {
+        vec4 acc = vec4(0.0);
+        float wsum = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                vec4 t = s_gi[clamp(lp.y + dy, 4, 19)][clamp(lp.x + dx, 4, 19)];
+                if (t.w <= 0.0) continue;
+                float w = clamp(1.0 - abs(t.w - z) / max(0.08 * z, 0.03), 0.0, 1.0);
+                acc += t * w;
+                wsum += w;
+            }
+        }
+        vec3 gi_out = (wsum > 0.0) ? (acc.rgb / wsum) : gi_rad;
+        ssil += gi_out * (gi_ubo.cam_up.w * 1.15 * (0.35 + 0.65 * ao) * gi_fade);
     }
 
     if (valid) {
