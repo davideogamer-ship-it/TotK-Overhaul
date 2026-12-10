@@ -51,7 +51,10 @@ typedef struct {
     uint32_t ao_w, ao_h;
     uint32_t vol_w, vol_h;
     uint32_t ssr_w, ssr_h;
-    float gpu_ms;
+    float gpu_ms;     // main hook: AO/SSIL/GI, fog, SSSR, composite
+    float water_ms;   // water SSR chain (Hi-Z, trace, resolve, apply)
+    float dof_ms;     // bokeh DoF (inside the water hook)
+    float vfx_ms;     // post-particle GI / reflections
     uint32_t frame_count;
 } VkOverhaulStats;
 

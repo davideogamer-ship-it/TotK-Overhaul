@@ -154,6 +154,8 @@ static struct {
     VkQueryPool qpool;
     float ts_period_ns;
     int q_primed;
+    VkQueryPool qpool2;   // 0 water start, 1 dof start, 2 water end, 3 vfx start, 4 vfx end
+    int q2_w_primed, q2_v_primed;
     uint32_t frame_idx;
 } O = {
     .cfg = {
@@ -417,6 +419,9 @@ void vk_overhaul_get_stats(VkOverhaulStats *out) {
     out->ssr_w = O.stats.ssr_w;
     out->ssr_h = O.stats.ssr_h;
     out->gpu_ms = O.stats.gpu_ms;
+    out->water_ms = O.stats.water_ms;
+    out->dof_ms = O.stats.dof_ms;
+    out->vfx_ms = O.stats.vfx_ms;
     out->frame_count = O.stats.frame_count;
 }
 
@@ -913,6 +918,8 @@ static int init_overhaul(VkCtx *c) {
         .queryCount = 2,
     };
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool) != VK_SUCCESS) O.qpool = VK_NULL_HANDLE;
+    qci.queryCount = 5;
+    if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool2) != VK_SUCCESS) O.qpool2 = VK_NULL_HANDLE;
 
     rt_log("vk_overhaul: initialized (Phase 4: XeGTAO+SSIL, 8 MiB L2-Resident World-Space GI Cache, G-Buffer Albedo, VolFog, ts_period=%.2f ns)", O.ts_period_ns);
     return O.ok = 1;
@@ -1423,7 +1430,11 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
         O.wtrace_state = 0;
         O.wtrace_prev_dbg = cfg.debug_view;
     }
-    if (!O.ok || !O.frame_ready || !cfg.enabled || (eff_water <= 0 && eff_dof <= 0 && cfg.debug_view != 15)) return;
+    if (!O.ok || !O.frame_ready || !cfg.enabled || (eff_water <= 0 && eff_dof <= 0 && cfg.debug_view != 15)) {
+        O.stats.water_ms = O.stats.dof_ms = 0.0f;
+        O.q2_w_primed = 0;
+        return;
+    }
     if (cfg.debug_view != 0 && cfg.debug_view != 15) return;
     if (!color || !color->img || !depth || !depth->img || !depth_v) return;
     if (color->width != O.frame_w || color->height != O.frame_h) return;
@@ -1480,6 +1491,17 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     }
 
     VkCommandBuffer cb = ex->cb;
+    if (O.qpool2 && O.q2_w_primed) {
+        uint64_t ts[3] = {0, 0, 0};
+        if (vkGetQueryPoolResults(c->device, O.qpool2, 0, 3, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[2] > ts[0] && ts[1] >= ts[0] && ts[2] >= ts[1]) {
+            O.stats.water_ms = (float)((double)(ts[1] - ts[0]) * (double)O.ts_period_ns * 1e-6);
+            O.stats.dof_ms = (float)((double)(ts[2] - ts[1]) * (double)O.ts_period_ns * 1e-6);
+        }
+    }
+    if (O.qpool2) {
+        vkCmdResetQueryPool(cb, O.qpool2, 0, 3);
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 0);
+    }
     init_layout_if_needed(cb, &O.water_t);
     init_layout_if_needed(cb, &O.water_meta_t);
     init_layout_if_needed(cb, &O.water_hist_t[0]);
@@ -1661,6 +1683,7 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
         O.water_hist_idx ^= 1;
     }
 
+    if (O.qpool2) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 1);
     // Optional Cinematic Bokeh DoF with sparse full-res thin-foliage edge repair & Link exemption (0.00 ms when Off)
     if (eff_dof > 0 && cfg.debug_view == 0 && O.pipe_dof) {
         if (ensure_target_fmt(c, &O.dof_tmp_t, w, h, color->format, "DoFTmp")) {
@@ -1722,12 +1745,20 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     };
     VkDependencyInfo dep_end = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_end};
     vkCmdPipelineBarrier2(cb, &dep_end);
+    if (O.qpool2) {
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 2);
+        O.q2_w_primed = 1;
+    }
     ex->recorded += 10;
     vk_exec_draw_new_cb(ex);
 }
 
 void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v) {
-    if (!vk_overhaul_want_vfx_gi() || !color || !color->img || !depth || !depth->img) return;
+    if (!vk_overhaul_want_vfx_gi() || !color || !color->img || !depth || !depth->img) {
+        O.stats.vfx_ms = 0.0f;
+        O.q2_v_primed = 0;
+        return;
+    }
     if (color->width != O.frame_w || color->height != O.frame_h) return;
 
     VkOverhaulCfg cfg;
@@ -1748,6 +1779,16 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
     vk_exec_barrier(ex);
     VkCommandBuffer cb = ex->cb;
     init_layout_if_needed(cb, &O.vfx_t);
+    if (O.qpool2 && O.q2_v_primed) {
+        uint64_t ts[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->device, O.qpool2, 3, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+            O.stats.vfx_ms = (float)((double)(ts[1] - ts[0]) * (double)O.ts_period_ns * 1e-6);
+        }
+    }
+    if (O.qpool2) {
+        vkCmdResetQueryPool(cb, O.qpool2, 3, 2);
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 3);
+    }
 
     vkCmdFillBuffer(cb, O.vfx_flag_buf, 0, 16, 0);
     VkMemoryBarrier2 mb_clr = {
@@ -1844,6 +1885,10 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
     } else {
         ex->recorded += 5;
     }
+    if (O.qpool2) {
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 4);
+        O.q2_v_primed = 1;
+    }
     vk_exec_draw_new_cb(ex);
 }
 
@@ -1876,6 +1921,7 @@ void vk_overhaul_release(void) {
     if (O.gi_buf) { vkDestroyBuffer(c->device, O.gi_buf, NULL); O.gi_buf = VK_NULL_HANDLE; }
     if (O.gi_mem) { vkFreeMemory(c->device, O.gi_mem, NULL); O.gi_mem = VK_NULL_HANDLE; }
     if (O.qpool) vkDestroyQueryPool(c->device, O.qpool, NULL);
+    if (O.qpool2) vkDestroyQueryPool(c->device, O.qpool2, NULL);
     if (O.pipe_ao) vkDestroyPipeline(c->device, O.pipe_ao, NULL);
     if (O.pipe_vol) vkDestroyPipeline(c->device, O.pipe_vol, NULL);
     if (O.pipe_comp) vkDestroyPipeline(c->device, O.pipe_comp, NULL);
@@ -1919,6 +1965,8 @@ void vk_overhaul_release(void) {
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
     O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.water_diag_logged = O.frame_ready = 0;
     O.qpool = VK_NULL_HANDLE;
+    O.qpool2 = VK_NULL_HANDLE;
+    O.q2_w_primed = O.q2_v_primed = 0;
     O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = VK_NULL_HANDLE;
     O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = VK_NULL_HANDLE;
     O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = VK_NULL_HANDLE;

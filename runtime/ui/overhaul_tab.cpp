@@ -75,9 +75,11 @@ extern "C" void tab_overhaul(float scale) {
             cfg.enabled ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.70f, 0.35f, 1.0f),
             "Status: %s (AO %ux%u, SSSR %ux%u) | GPU: %.2f ms | GI 8MB: %s | SSSR: %s | INSERT",
             cfg.enabled ? "ACTIVE" : "BYPASSED",
-            st.ao_w, st.ao_h, st.ssr_w, st.ssr_h, st.gpu_ms,
+            st.ao_w, st.ao_h, st.ssr_w, st.ssr_h, st.gpu_ms + st.water_ms + st.dof_ms + st.vfx_ms,
             st.gi_active ? "ON" : "OFF",
             st.ssr_active ? "ON" : "OFF");
+        ImGui::TextDisabled("GPU split: Main (AO/SSIL/GI/Fog/SSSR/Composite) %.2f | Water %.2f | DoF %.2f | VFX %.2f ms",
+                            st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms);
     } else {
         ImGui::TextDisabled("Status: Waiting for 3D G-Buffer...  |  Live A/B Hotkey: INSERT");
     }
