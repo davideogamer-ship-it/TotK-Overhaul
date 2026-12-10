@@ -199,7 +199,7 @@ void main() {
     // Hit stability & smooth fade-in path
     f16vec3 out_r = cur_r;
     float16_t out_conf = cur_conf * (hit_is_char ? 0.75hf : 0.45hf);
-    if (have_hist && !hit_is_char) {
+    if (have_hist && !hit_is_char && h.a > 0.0) {  // signed (char) history never blends into static hits
         // Character hits never blend history: reprojected history is Link's
         // reflection at previous positions (camera-only prev_vp cannot track
         // him), which ghosts his reflection while he moves. Static hits keep
@@ -215,7 +215,7 @@ void main() {
     // Asymmetric rate limit: conf may fall instantly but rises at most
     // +0.25/frame over history. One-frame sky/conf spikes at distance
     // (far lake flicker) cannot flash through; sustained hits ramp in ~4f.
-    if (have_hist && !hit_is_char) {
+    if (have_hist && !hit_is_char && h.a > 0.0) {  // signed (char) history never blends into static hits
         float prev_conf = abs(h.a);
         float oc = clamp(float(out_conf), 0.0, 1.0);
         if (oc > prev_conf + 0.25) oc = prev_conf + 0.25;

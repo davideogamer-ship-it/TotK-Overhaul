@@ -130,9 +130,13 @@ void main() {
             float meta_x = texelFetch(water_meta_in, px, 0).x;
             bool hit_is_char = (meta_x < -0.01);
             if (!hit_is_char && abs(meta_x) < 0.05) {
-                const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-                for (int i = 0; i < 4; i++) {
-                    if (texelFetch(water_meta_in, clamp(px + offs[i], ivec2(0), full_max), 0).x < -0.01) hit_is_char = true;
+                // Full 3x3 dilation: thin held-item reflections (sword class 160)
+                // are 1-2 px wide; a 4-cross test toggles frame-to-frame at their
+                // edges, flickering DLAA's reactive mask (ghosting around sword).
+                for (int dy = -1; dy <= 1 && !hit_is_char; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (texelFetch(water_meta_in, clamp(px + ivec2(dx, dy), ivec2(0), full_max), 0).x < -0.01) { hit_is_char = true; break; }
+                    }
                 }
             }
             if (hit_is_char) refl_reactive = 0.85;
