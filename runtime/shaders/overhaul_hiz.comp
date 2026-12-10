@@ -12,6 +12,7 @@ OVERHAUL_GICAM_PREFIX(2)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+#include "overhaul_depth.glsl"
 
 layout(push_constant) uniform Params {
     vec4 dims;  // x: dst_w, y: dst_h, z: src_w, w: src_h
@@ -19,14 +20,6 @@ layout(push_constant) uniform Params {
     vec4 pad2;
     vec4 pad3;
 } pc;
-
-float linearize_d32(float d) {
-    float z_ndc = d * 2.0 - 1.0;
-    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
-    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
-    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
-    return clamp(z, 0.05, gi_ubo.proj_info.z);
-}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);

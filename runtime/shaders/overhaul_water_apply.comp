@@ -16,6 +16,7 @@ OVERHAUL_GICAM_PREFIX(6)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+#include "overhaul_depth.glsl"
 layout(binding = 7, r8) uniform image2D dlss_mask;
 layout(binding = 8) uniform sampler2D water_meta_in;
 
@@ -25,18 +26,6 @@ layout(push_constant) uniform Params {
     vec4 pad2;
     vec4 pad3;
 } pc;
-
-float lin_to_z(float d) {
-    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
-}
-
-float linearize_d32(float d) {
-    float z_ndc = d * 2.0 - 1.0;
-    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
-    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
-    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
-    return clamp(z, 0.05, gi_ubo.proj_info.z);
-}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 u = uv - pc.pad1.yz;

@@ -14,6 +14,7 @@ layout(binding = 5) uniform sampler2D gbuf3;
 layout(binding = 6, r11f_g11f_b10f) uniform image2D scene;
 OVERHAUL_GICAM_PREFIX(7)
 } gi_ubo;
+#include "overhaul_depth.glsl"
 layout(binding = 8, std430) readonly buffer VfxFlag {
     uvec4 flag;
 } vfx_flag;
@@ -27,18 +28,6 @@ layout(push_constant) uniform Params {
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
-float lin_to_z(float d) {
-    return gi_ubo.proj_info.w + d * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
-}
-
-float linearize_d32(float d) {
-    float z_ndc = d * 2.0 - 1.0;
-    float den = z_ndc * gi_ubo.proj_w.z - gi_ubo.proj_z.z;
-    if (abs(den) < 1e-6) return gi_ubo.proj_info.z;
-    float z = (z_ndc * gi_ubo.proj_w.w - gi_ubo.proj_z.w) / den;
-    return clamp(z, 0.05, gi_ubo.proj_info.z);
 }
 
 vec3 view_pos(vec2 uv, float z) {
