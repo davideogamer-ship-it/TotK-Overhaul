@@ -173,6 +173,7 @@ static struct {
     VkQueryPool qpool2;   // 0 water start, 1 dof start, 2 water end, 3 vfx start, 4 vfx end
     int q2_w_primed, q2_v_primed;
     uint32_t frame_idx;
+    uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (exec hook); water hook skips rebuild
 } O = {
     .cfg = {
         .enabled = 1,
@@ -724,11 +725,11 @@ static int init_overhaul(VkCtx *c) {
     typedef struct { const char *types; const uint32_t *spv; size_t spv_bytes;
                      VkDescriptorSetLayout *dsl; VkPipelineLayout *lay; VkPipeline *pipe; } OvhPipeDef;
     static const OvhPipeDef kPipes[] = {
-        {"SSIBUS",       overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
+        {"SSIBUSS",      overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
         {"SSIBU",        overhaul_volumetric_spv,   sizeof overhaul_volumetric_spv,   &O.dsl_vol,        &O.lay_vol,        &O.pipe_vol},
         {"SISSSSSSBUSSI", overhaul_composite_spv,   sizeof overhaul_composite_spv,    &O.dsl_comp,       &O.lay_comp,       &O.pipe_comp},
         {"SSBUSS",       overhaul_gi_cache_spv,     sizeof overhaul_gi_cache_spv,     &O.dsl_gi,         &O.lay_gi,         &O.pipe_gi},
-        {"SSSSIBU",      overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
+        {"SSSSIBUS",     overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
         {"SSISSU",       overhaul_sssr_resolve_spv, sizeof overhaul_sssr_resolve_spv, &O.dsl_ssr_res,    &O.lay_ssr_res,    &O.pipe_ssr_res},
         {"SIU",          overhaul_hiz_spv,          sizeof overhaul_hiz_spv,          &O.dsl_hiz,        &O.lay_hiz,        &O.pipe_hiz},
         {"SSSSSIBUSI",  overhaul_water_ssr_spv,    sizeof overhaul_water_ssr_spv,    &O.dsl_water_ssr,  &O.lay_water_ssr,  &O.pipe_water_ssr},
@@ -859,6 +860,10 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     VkImageView depth_v = vk_exec_target_view(j->depth.img, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
     VkImageView scene_v = vk_exec_target_view(j->scene.img, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
     if (!depth_v || !scene_v) return;
+    // D32F view of the same depth image for the Hi-Z pyramid builder (Phase 15).
+    VkImageView d32_v = (j->depth.format == VK_FORMAT_D32_SFLOAT)
+        ? vk_exec_target_view(j->depth.img, VK_FORMAT_D32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, j->depth.level, j->depth.base_layer, 1, 0)
+        : VK_NULL_HANDLE;
     VkImageView sun_v = j->sun.img ? vk_exec_target_view(j->sun.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
     VkImageView gbuf0_v = j->gbuf0.img ? vk_exec_target_view(j->gbuf0.img, j->gbuf0.format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
     VkImageView gbuf1_v = j->gbuf1.img ? vk_exec_target_view(j->gbuf1.img, j->gbuf1.format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
@@ -1032,6 +1037,63 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
 
     float phase = (float)(O.frame_idx & 63u);
 
+    // Hi-Z pyramid for SSSR skip-ahead + GI probe visibility (Phase 15).
+    // Built here (exec hook) when SSSR or GI is on; the water hook rebuilds it
+    // later in the frame only if water is on (same depth source, same result).
+    int want_hiz = (d32_v != VK_NULL_HANDLE) && (want_ssr || (eff_gi > 0 && cam_valid));
+    float hiz_has = 0.0f;
+    if (want_hiz) {
+        if (!ensure_hiz(c, &O.hiz, j->scene.width, j->scene.height)) {
+            want_hiz = 0;
+        } else {
+            init_hiz_layout_if_needed(cb, &O.hiz);
+            VkMemoryBarrier2 mb_hz0 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            };
+            VkDependencyInfo dep_hz0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_hz0};
+            vkCmdPipelineBarrier2(cb, &dep_hz0);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
+            uint32_t src_w = j->scene.width, src_h = j->scene.height;
+            for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
+                uint32_t dst_w = O.hiz.w >> m;
+                uint32_t dst_h = O.hiz.h >> m;
+                if (dst_w < 1u) dst_w = 1u;
+                if (dst_h < 1u) dst_h = 1u;
+                VkDescriptorImageInfo di_hsrc = {O.samp_nearest, (m == 0u) ? d32_v : O.hiz.mip_view[m - 1u], VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo di_hdst = {VK_NULL_HANDLE, O.hiz.mip_view[m], VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet w_hz[3] = {
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hsrc},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_hdst},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+                };
+                float pc_hz[16] = {(float)dst_w, (float)dst_h, (float)src_w, (float)src_h,
+                                   (m == 0u) ? 0.0f : 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 3, w_hz);
+                vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
+                vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
+                VkMemoryBarrier2 mb_hz = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                };
+                VkDependencyInfo dep_hz = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_hz};
+                vkCmdPipelineBarrier2(cb, &dep_hz);
+                src_w = dst_w;
+                src_h = dst_h;
+            }
+            hiz_has = 1.0f;
+            O.hiz_built_frame = O.frame_idx;
+        }
+    }
+    // Valid fallback view when Hi-Z was not built (shaders gate on has_hiz).
+    VkDescriptorImageInfo di_hiz_full = {O.samp_nearest, (hiz_has > 0.5f && O.hiz.full_view) ? O.hiz.full_view : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+
     // --- Pass 1A: LDS Visibility-Bitmask XeGTAO + SSIL + World-Space GI Query (with real G-Buffer normals) ---
     VkDescriptorImageInfo di_depth_n = {O.samp_nearest, depth_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_scene_s = {O.samp_linear, scene_v, VK_IMAGE_LAYOUT_GENERAL};
@@ -1044,18 +1106,19 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             j->pc[0], j->pc[1], j->pc[2], (float)cfg.ao_radius_cm * 0.01f,
             (float)eff_ao * 0.01f, (float)eff_ssil * 0.01f, phase, (float)tier,
             (float)ao_w, (float)ao_h, 1.0f / (float)ao_w, 1.0f / (float)ao_h,
-            (float)j->scene.width, (float)j->scene.height, (tier == 0) ? 2.0f : 1.0f, 0.0f,
+            (float)j->scene.width, (float)j->scene.height, (tier == 0) ? 2.0f : 1.0f, hiz_has,
         };
-        VkWriteDescriptorSet w_ao[6] = {
+        VkWriteDescriptorSet w_ao[7] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_scene_s},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_w},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_ao);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ao, 0, 6, w_ao);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ao, 0, 7, w_ao);
         vkCmdPushConstants(cb, O.lay_ao, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ao, pc_ao);
         vkCmdDispatch(cb, (ao_w + 15) / 16, (ao_h + 15) / 16, 1);
     }
@@ -1088,10 +1151,10 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         float pc_ssr[16] = {
             (float)ssr_w, (float)ssr_h, 1.0f / (float)ssr_w, 1.0f / (float)ssr_h,
             (float)j->scene.width, (float)j->scene.height, phase, 0.0f,
-            0, 0, 0, 0, 0, 0, 0, 0,
+            (float)O.hiz.w, (float)O.hiz.h, hiz_has, 0.0f, 0, 0, 0, 0,
         };
         VkDescriptorImageInfo di_ssr_w = {VK_NULL_HANDLE, O.ssr_raw_t.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w_ssr[7] = {
+        VkWriteDescriptorSet w_ssr[8] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_scene_s},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
@@ -1099,9 +1162,10 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ssr_w},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_ssr);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr, 0, 7, w_ssr);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr, 0, 8, w_ssr);
         vkCmdPushConstants(cb, O.lay_ssr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ssr, pc_ssr);
         vkCmdDispatch(cb, (ssr_w + 7) / 8, (ssr_h + 7) / 8, 1);
     }
@@ -1353,8 +1417,9 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     };
     VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
 
-    if (eff_water > 0 || cfg.debug_view == 15) {
-        // Build 5-mip linear view-Z Min-Z pyramid from D32F depth (~0.07 ms on RTX 4070)
+    if ((eff_water > 0 || cfg.debug_view == 15) && !(O.hiz_built_frame == O.frame_idx && depth->img == O.frame_depth_img)) {
+        // Build 5-mip linear view-Z Min-Z pyramid from D32F depth (~0.07 ms on RTX 4070).
+        // Skipped when the exec hook already built it this frame (Phase 15).
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
         uint32_t src_w = w, src_h = h;
         for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
@@ -1378,6 +1443,7 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
             src_w = dst_w;
             src_h = dst_h;
         }
+        O.hiz_built_frame = O.frame_idx;
 
         uint64_t now_ns = plat_now_ns();
         if (!O.t0_ns) O.t0_ns = now_ns;

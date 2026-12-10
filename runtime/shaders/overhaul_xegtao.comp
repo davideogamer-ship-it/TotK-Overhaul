@@ -16,13 +16,15 @@ layout(binding = 3, std430) readonly buffer GiHashGrid {
 } gi;
 OVERHAUL_GICAM_PREFIX(4)
 } gi_ubo;
+#include "overhaul_depth.glsl"
 layout(binding = 5) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
+layout(binding = 6) uniform sampler2D hiz_pyr;             // RG32F min/max view-Z pyramid (full_view); unused when has_hiz=0
 
 layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_radius_m
     vec4 cfg;    // x: ao_strength, y: ssil_strength, z: frame_phase, w: quality (0=Bal half-res, 1=Ultra, 2=Max)
     vec4 size;   // x: ao_w, y: ao_h, z: 1/ao_w, w: 1/ao_h
-    vec4 extra;  // x: full_w, y: full_h, z: ao_scale (1 or 2), w: 0
+    vec4 extra;  // x: full_w, y: full_h, z: ao_scale (1 or 2), w: has_hiz (0/1)
 } pc;
 
 shared float s_depth[24][24];
@@ -125,6 +127,40 @@ vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
     return vec4(0.0);
 }
 
+// Screen-space segment visibility for one GI cache probe (Phase 15).
+// Projects surface point and probe centre, walks the segment through the
+// Hi-Z pyramid (mip 0 cells, 2x2 px): if any cell's max-Z is in front of the
+// segment's Z range there, the probe is occluded (thin-wall leak fix).
+// Conservative: off-screen / behind-camera segments return visible.
+bool gi_segment_visible(vec3 wFrom, vec3 wTo) {
+    if (pc.extra.w < 0.5) return true;
+    vec3 pf = wFrom - gi_ubo.cam_pos.xyz;
+    vec3 pt = wTo - gi_ubo.cam_pos.xyz;
+    vec3 vf = vec3(dot(pf, gi_ubo.cam_right.xyz), dot(pf, gi_ubo.cam_up.xyz), dot(pf, gi_ubo.cam_back.xyz));
+    vec3 vt = vec3(dot(pt, gi_ubo.cam_right.xyz), dot(pt, gi_ubo.cam_up.xyz), dot(pt, gi_ubo.cam_back.xyz));
+    if (vf.z > -0.05 || vt.z > -0.05) return true;
+    vec2 uvf = vec2(vf.x * gi_ubo.proj_info.x / -vf.z, -vf.y * gi_ubo.proj_info.y / -vf.z) * 0.5 + 0.5;
+    vec2 uvt = vec2(vt.x * gi_ubo.proj_info.x / -vt.z, -vt.y * gi_ubo.proj_info.y / -vt.z) * 0.5 + 0.5;
+    vec2 P0 = uvf * pc.extra.xy;
+    vec2 P1 = uvt * pc.extra.xy;
+    vec2 dP = P1 - P0;
+    float len = length(dP);
+    if (len < 2.0) return true;
+    if (P0.x < 0.0 || P0.y < 0.0 || P0.x >= pc.extra.x || P0.y >= pc.extra.y) return true;
+    if (P1.x < 0.0 || P1.y < 0.0 || P1.x >= pc.extra.x || P1.y >= pc.extra.y) return true;
+    float steps = clamp(len / 4.0, 2.0, 16.0);
+    for (int i = 1; i <= 16; i++) {
+        if (float(i) > steps) break;
+        float f = float(i) / (steps + 1.0);
+        vec2 P = P0 + dP * f;
+        vec3 vseg = mix(vf, vt, f);
+        float zseg = -vseg.z;
+        vec2 mm = texelFetch(hiz_pyr, clamp(ivec2(floor(P * 0.5)), ivec2(0), ivec2(pc.extra.xy * 0.5) - 1), 0).xy;
+        if (mm.y > 0.01 && mm.y < zseg - max(0.06, zseg * 0.01)) return false;
+    }
+    return true;
+}
+
 vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {
     uint lod = gi_lod_for_dist(z);
     float cellSize = gi_cell_size(lod);
@@ -139,7 +175,10 @@ vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {
     vec3 jitter = (tW * (noise_a - 0.5) + bW * (noise_r - 0.5)) * (0.85 * cellSize);
 
     // Probe 1: opposing ceiling/overhang/wall facing -nW
-    vec4 hitOpp = gi_lookup(wPos + nW * (cellSize * (0.95 + noise_r * 0.65)) + jitter, -nW, lod, frame);
+    vec3 probe1Pos = wPos + nW * (cellSize * (0.95 + noise_r * 0.65)) + jitter;
+    vec4 hitOpp = gi_lookup(probe1Pos, -nW, lod, frame);
+    float wOpp = 1.0;
+    if (hitOpp.a > 0.001 && !gi_segment_visible(wPos + nW * cellSize * 0.35, probe1Pos)) wOpp = 0.0;
     // Probe 2 & 3: opposing tangent-hemisphere reflectors facing -dirA / -dirB (never self-sample own face bucket)
     vec3 dirA = normalize(nW * 0.55 + rotT * 0.835);
     vec3 dirB = normalize(nW * 0.55 - rotT * 0.835);
@@ -151,7 +190,8 @@ vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {
         hitA = gi_lookup(wPos + rotT * (cellSize * 1.0) - vec3(0.0, cellSize * (0.6 + noise_r * 0.8), 0.0), vec3(0.0, 1.0, 0.0), lod, frame);
         wA = 0.45;
     }
-    return (hitOpp.rgb * hitOpp.a + hitA.rgb * (hitA.a * wA) + hitB.rgb * (hitB.a * wB)) * (1.0 / 3.0);
+    float wsum = wOpp + wA + wB;
+    return (hitOpp.rgb * hitOpp.a * wOpp + hitA.rgb * (hitA.a * wA) + hitB.rgb * (hitB.a * wB)) * (3.0 / max(wsum, 1e-4)) * (1.0 / 3.0);
 }
 
 void main() {

@@ -16,11 +16,13 @@ layout(binding = 5, std430) readonly buffer GiHashGrid {
 } gi;
 OVERHAUL_GICAM_PREFIX(6)
 } gi_ubo;
+#include "overhaul_depth.glsl"
+layout(binding = 7) uniform sampler2D hiz_pyr;  // RG32F min/max view-Z pyramid (full_view); has_hiz=0 -> unused
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
     vec4 full;  // x: full_w, y: full_h, z: frame_phase, w: 0
-    vec4 pad2;
+    vec4 pad2;  // x: hiz_w, y: hiz_h, z: has_hiz (0/1), w: 0
     vec4 pad3;
 } pc;
 
@@ -95,7 +97,7 @@ void main() {
 
     ivec2 full_px = clamp(px * 2, ivec2(0), ivec2(pc.full.xy) - 1);
     float d0 = texelFetch(lin_depth, full_px, 0).x;
-    float z = gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+    float z = lin_to_z(d0);
     if (d0 <= 0.0 || d0 >= 0.995 || z > 90.0 || (gi_ubo.meta.w & 2u) == 0u) {
         imageStore(ssr_out, px, vec4(0.0));
         return;
@@ -188,14 +190,41 @@ void main() {
     float prev_rz = -p0.z;
     float prev_sz = z;
 
+    // Hi-Z skip-ahead (Phase 15): same (uv,1/Z) march and hit tests as before,
+    // but segments provably in front of the cell's min-Z (or behind max-Z +
+    // thickness) are jumped over instead of sampled. Conservative: a skipped
+    // segment can never contain a hit the linear march would have found.
+    bool use_hiz = (pc.pad2.z > 0.5);
+    vec2 P0 = uv0 * pc.full.xy;
+    vec2 dP = (uv_end - uv0) * pc.full.xy;
+    float ray_pix_len = length(dP);
+    float s_cur = 0.0;
+
     for (int i = 1; i <= steps; i++) {
         float frac = (float(i) - 0.5 + (r2 - 0.5) * 0.65) / float(steps);
         float s = pow(frac, 1.35);
+        if (use_hiz && ray_pix_len >= 8.0 && s_cur > 0.0 && s_cur < s) {
+            vec2 Pcur = P0 + dP * s_cur;
+            vec2 cz_mm = texelFetch(hiz_pyr, clamp(ivec2(floor(Pcur / 4.0)), ivec2(0), ivec2(pc.pad2.xy / 4.0) - 1), 2).xy;
+            float rz_a = 1.0 / mix(invZ0, invZ_end, s_cur);
+            float rz_b = 1.0 / mix(invZ0, invZ_end, s);
+            float rz_lo = min(rz_a, rz_b), rz_hi = max(rz_a, rz_b);
+            float thick_hi = max(0.28 + cz_mm.y * 0.035, abs(rz_b - rz_a) * 1.6) * 2.0;
+            if (rz_hi < cz_mm.x + 0.005 || rz_lo > cz_mm.y + thick_hi) {
+                prev_s = s;
+                prev_rz = rz_b;
+                float sd_skip = textureLod(lin_depth, mix(uv0, uv_end, s), 0.0).x;
+                prev_sz = (sd_skip <= 0.0 || sd_skip >= 0.995) ? gi_ubo.proj_info.z : lin_to_z(sd_skip);
+                s_cur = s;
+                continue;
+            }
+        }
         vec2 suv = mix(uv0, uv_end, s);
         float rz = 1.0 / mix(invZ0, invZ_end, s);
         float sd = textureLod(lin_depth, suv, 0.0).x;
+        s_cur = s;
         if (sd <= 0.0 || sd >= 0.995) { prev_s = s; prev_rz = rz; prev_sz = gi_ubo.proj_info.z; continue; }
-        float sz = gi_ubo.proj_info.w + sd * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+        float sz = lin_to_z(sd);
         float step_dz = max(abs(rz - prev_rz), 0.12);
         float thick = max(0.28 + sz * 0.035, step_dz * 1.6);
         bool crossed = (prev_rz <= prev_sz + 0.06) && (rz > sz + 0.02);
@@ -207,7 +236,7 @@ void main() {
                 float mid = 0.5 * (lo + hi);
                 vec2 muv = mix(uv0, uv_end, mid);
                 float mrz = 1.0 / mix(invZ0, invZ_end, mid);
-                float msz = gi_ubo.proj_info.w + textureLod(lin_depth, muv, 0.0).x * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+                float msz = lin_to_z(textureLod(lin_depth, muv, 0.0).x);
                 if (mrz > msz + 0.02) hi = mid; else lo = mid;
             }
             hit_t = hi * t_clip;
