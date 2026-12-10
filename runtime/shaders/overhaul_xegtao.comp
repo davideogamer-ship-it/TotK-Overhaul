@@ -187,14 +187,7 @@ vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {
         hitA = gi_lookup(wPos + rotT * (cellSize * 1.0) - vec3(0.0, cellSize * (0.6 + noise_r * 0.8), 0.0), vec3(0.0, 1.0, 0.0), lod, frame);
         wA = 0.45;
     }
-    vec3 sum = hitOpp.rgb * hitOpp.a + hitA.rgb * (hitA.a * wA) + hitB.rgb * (hitB.a * wB);
-    // Coverage normalisation: a miss used to contribute 0, so sparse cells (animated meshes whose
-    // world cells get only a few jittered writes) flipped between ~0 and ~1/3 per pixel = stipple.
-    // Fully covered probes (cov == 3, converged static world) are unchanged; partial coverage is
-    // lifted half-way toward the mean of the probes that did hit.
-    float cov = float(hitOpp.a > 0.001) + float(hitA.a > 0.001) + float(hitB.a > 0.001);
-    float lift = (cov > 0.5) ? mix(1.0, 3.0 / cov, 0.5) : 1.0;
-    return sum * (lift * (1.0 / 3.0));
+    return (hitOpp.rgb * hitOpp.a + hitA.rgb * (hitA.a * wA) + hitB.rgb * (hitB.a * wB)) * (1.0 / 3.0);
 }
 
 void main() {

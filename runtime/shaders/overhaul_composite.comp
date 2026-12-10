@@ -356,6 +356,27 @@ void main() {
 
         bool hist_ok = ((gi_ubo.meta.w & 8u) != 0u) && (gi_ubo.meta.y != 0u);
         bool is_char = ((gi_ubo.meta.w & 1u) != 0u) && (texelFetch(gbuf0, px, 0).g > 0.251);
+        if (is_char) {
+            // Characters are excluded from temporal history (they move) and from GI-cache writes, so
+            // their world cells are only sparsely covered by neighbours: the cache lookup returns a
+            // hit/miss lattice (4-px dashes, diagonal rows). The 9-tap above only dissolves 2x2 quads;
+            // use a wide (+-6 px) depth-aware gaussian here. Char pixels only, so the cost is tiny.
+            vec4 ca = vec4(0.0);
+            float cw = 0.0;
+            for (int cy = -2; cy <= 2; cy++) {
+                for (int cx = -2; cx <= 2; cx++) {
+                    ivec2 q = clamp(px + ivec2(cx, cy) * 3, ivec2(0), full_max);
+                    float qz = lin_to_z(texelFetch(lin_depth, q, 0).x);
+                    float dzc = abs(qz - z) / z_tol;
+                    float w = exp(-dzc * dzc * 2.0 - float(cx * cx + cy * cy) * 0.16);
+                    vec4 s = half_res ? texelFetch(ao_ssil_in, clamp(q >> 1, ivec2(0), ao_max), 0)
+                                      : texelFetch(ao_ssil_in, q, 0);
+                    ca += s * w;
+                    cw += w;
+                }
+            }
+            if (cw > 1e-4) filt = mix(filt, ca / cw, 0.85);
+        }
         if (hist_ok && !is_char) {
             vec3 p_h = view_pos(uv, z);
             vec3 wPos_h = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p_h.x + gi_ubo.cam_up.xyz * p_h.y + gi_ubo.cam_back.xyz * p_h.z;
