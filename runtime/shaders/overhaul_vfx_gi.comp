@@ -138,8 +138,13 @@ void main() {
             }
         }
         // Particle-free opaque glowing held items (160 band: fused gems, Star Fragments, Zonai lights)
-        // Seed single-frame vfx_out for same-frame local scatter & reflections ONLY (strictly isolated from GI cache!)
-        if (cand.r + cand.g + cand.b <= 1e-4 && have_g0 && g0 > 0.58 && g0 < 0.85) {
+        // DISABLED (Phase 15): seeding moving held items into the quarter-res
+        // vfx_out reseeds them every frame; vfx_apply then scatters/reflects
+        // that energy with per-frame cell jitter - visible shimmer/ghosting
+        // around a swinging sword, worst over water (Part B reflections).
+        // Held items are opaque geometry the game already lights; particle
+        // (delta-based) seeding above is unaffected.
+        if (false && cand.r + cand.g + cand.b <= 1e-4 && have_g0 && g0 > 0.58 && g0 < 0.85) {
             float cl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
             float cmax = max(sc.r, max(sc.g, sc.b));
             float cmin = min(sc.r, min(sc.g, sc.b));
