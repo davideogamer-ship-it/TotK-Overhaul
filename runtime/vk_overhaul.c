@@ -69,6 +69,45 @@ typedef struct {
     int initialized;
 } OvhHiZ;
 
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// Single source of truth for preset values (index: 0 Performance, 1 Balanced,
+// 2 Ultra [default], 3 Max, 4 Cinematic). O.cfg initialises from kPresets[2];
+// vk_overhaul_reset_defaults() restores it; cfg.c metas mirror Ultra and must
+// be updated together with this table.
+typedef struct {
+    int ao_strength, ao_radius_cm, ssil_strength, gi_strength, ssr_strength;
+    int water_strength, wet_strength, skin_strength, fog_strength, dof_strength;
+    int lod_bias_100;
+    int ao_on, ssil_on, gi_on, ssr_on, water_on, vfx_on, wet_on, skin_on, fog_on, dof_on;
+} OvhPreset;
+static const OvhPreset kPresets[5] = {
+    // Performance (~0.8 ms: Half-Res AO/SSIL, SSSR/Wet/Skin/DoF OFF)
+    {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0},
+    // Balanced (~1.4 ms: Half-Res AO + Full Suite, DoF OFF)
+    {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
+    // Ultra (~1.9 ms, Default: Full-Res 2-Slice AO + Full Suite)
+    {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
+    // Max (~2.4 ms: Full-Res 3-Slice AO + 20-Step SSSR, Crisp)
+    {85, 130, 100, 100, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
+    // Cinematic (Max tier + rich atmosphere + Bokeh DoF ON)
+    {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+};
+static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
+    const OvhPreset *pr = &kPresets[clampi(preset, 0, 4)];
+    c->preset = clampi(preset, 0, 4);
+    c->ao_strength = pr->ao_strength; c->ao_radius_cm = pr->ao_radius_cm;
+    c->ssil_strength = pr->ssil_strength; c->gi_strength = pr->gi_strength;
+    c->ssr_strength = pr->ssr_strength; c->water_strength = pr->water_strength;
+    c->wet_strength = pr->wet_strength; c->skin_strength = pr->skin_strength;
+    c->fog_strength = pr->fog_strength; c->dof_strength = pr->dof_strength;
+    c->lod_bias_100 = pr->lod_bias_100;
+    c->ao_on = pr->ao_on; c->ssil_on = pr->ssil_on; c->gi_on = pr->gi_on;
+    c->ssr_on = pr->ssr_on; c->water_on = pr->water_on; c->vfx_on = pr->vfx_on;
+    c->wet_on = pr->wet_on; c->skin_on = pr->skin_on; c->fog_on = pr->fog_on;
+    c->dof_on = pr->dof_on;
+}
+
 static struct {
     int cfg_loaded;
     volatile VkOverhaulCfg cfg;
@@ -163,7 +202,6 @@ static struct {
     },
 };
 
-static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // Map 5 UI presets (0=Performance, 1=Balanced, 2=Ultra, 3=Max, 4=Cinematic) to 3 shader quality tiers (0..2).
 static int preset_shader_tier(int preset) {
@@ -173,6 +211,11 @@ static int preset_shader_tier(int preset) {
 static void load_cfg_once(void) {
     if (O.cfg_loaded) return;
     O.cfg_loaded = 1;
+    // Start from the Ultra preset table (single source of truth), then let
+    // totk.ini / environment overrides win field by field below.
+    preset_into_cfg((VkOverhaulCfg *)&O.cfg, 2);
+    O.cfg.enabled = 1;
+    O.cfg.debug_view = 0;
     const char *s;
     if ((s = cfg_get("TOTK_OVERHAUL")) != NULL) O.cfg.enabled = atoi(s) != 0;
     if ((s = cfg_get("TOTK_OVERHAUL_PRESET")) != NULL) O.cfg.preset = clampi(atoi(s), 0, 4);
@@ -297,80 +340,15 @@ int vk_overhaul_toggle(void) {
 void vk_overhaul_apply_preset(int preset, int save_ini) {
     VkOverhaulCfg c;
     vk_overhaul_get_cfg(&c);
-    c.preset = clampi(preset, 0, 4);
-    if (c.preset == 0) { // Performance (~0.8 ms: Half-Res AO/SSIL, SSSR/Wet/Skin/DoF OFF)
-        c.ao_on = 1; c.ao_strength = 60; c.ao_radius_cm = 90;
-        c.ssil_on = 1; c.ssil_strength = 70;
-        c.gi_on = 1; c.gi_strength = 65;
-        c.ssr_on = 0; c.ssr_strength = 65;
-        c.water_on = 1; c.water_strength = 75;
-        c.vfx_on = 1;
-        c.wet_on = 0; c.wet_strength = 30;
-        c.skin_on = 0; c.skin_strength = 35;
-        c.fog_on = 1; c.fog_strength = 35;
-        c.dof_on = 0; c.dof_strength = 45;
-        c.lod_bias_100 = -35;
-    } else if (c.preset == 1) { // Balanced (~1.4 ms: Half-Res AO + Full Suite, DoF OFF)
-        c.ao_on = 1; c.ao_strength = 70; c.ao_radius_cm = 100;
-        c.ssil_on = 1; c.ssil_strength = 80;
-        c.gi_on = 1; c.gi_strength = 75;
-        c.ssr_on = 1; c.ssr_strength = 65;
-        c.water_on = 1; c.water_strength = 80;
-        c.vfx_on = 1;
-        c.wet_on = 1; c.wet_strength = 30;
-        c.skin_on = 1; c.skin_strength = 35;
-        c.fog_on = 1; c.fog_strength = 40;
-        c.dof_on = 0; c.dof_strength = 45;
-        c.lod_bias_100 = -50;
-    } else if (c.preset == 2) { // Ultra (~1.9 ms, Default: Full-Res 2-Slice AO + Full Suite)
-        c.ao_on = 1; c.ao_strength = 75; c.ao_radius_cm = 110;
-        c.ssil_on = 1; c.ssil_strength = 85;
-        c.gi_on = 1; c.gi_strength = 85;
-        c.ssr_on = 1; c.ssr_strength = 80;
-        c.water_on = 1; c.water_strength = 85;
-        c.vfx_on = 1;
-        c.wet_on = 1; c.wet_strength = 35;
-        c.skin_on = 1; c.skin_strength = 40;
-        c.fog_on = 1; c.fog_strength = 45;
-        c.dof_on = 0; c.dof_strength = 45;
-        c.lod_bias_100 = -50;
-    } else if (c.preset == 3) { // Max (~2.4 ms: Full-Res 3-Slice AO + 20-Step SSSR, Crisp)
-        c.ao_on = 1; c.ao_strength = 85; c.ao_radius_cm = 130;
-        c.ssil_on = 1; c.ssil_strength = 100;
-        c.gi_on = 1; c.gi_strength = 100;
-        c.ssr_on = 1; c.ssr_strength = 95;
-        c.water_on = 1; c.water_strength = 95;
-        c.vfx_on = 1;
-        c.wet_on = 1; c.wet_strength = 45;
-        c.skin_on = 1; c.skin_strength = 50;
-        c.fog_on = 1; c.fog_strength = 55;
-        c.dof_on = 0; c.dof_strength = 45;
-        c.lod_bias_100 = -70;
-    } else { // Cinematic (Max tier + rich atmosphere + Bokeh DoF ON)
-        c.ao_on = 1; c.ao_strength = 82; c.ao_radius_cm = 125;
-        c.ssil_on = 1; c.ssil_strength = 95;
-        c.gi_on = 1; c.gi_strength = 95;
-        c.ssr_on = 1; c.ssr_strength = 90;
-        c.water_on = 1; c.water_strength = 95;
-        c.vfx_on = 1;
-        c.wet_on = 1; c.wet_strength = 50;
-        c.skin_on = 1; c.skin_strength = 50;
-        c.fog_on = 1; c.fog_strength = 60;
-        c.dof_on = 1; c.dof_strength = 45;
-        c.lod_bias_100 = -75;
-    }
+    preset_into_cfg(&c, preset);
     vk_overhaul_set_cfg(&c, save_ini);
 }
 
 void vk_overhaul_reset_defaults(int save_ini) {
-    VkOverhaulCfg c = {
-        .enabled = 1, .preset = 2, .ao_strength = 75, .ao_radius_cm = 110,
-        .ssil_strength = 85, .gi_strength = 85, .ssr_strength = 80, .water_strength = 85,
-        .wet_strength = 35, .skin_strength = 40, .fog_strength = 45, .dof_strength = 45,
-        .lod_bias_100 = -50, .debug_view = 0,
-        .ao_on = 1, .ssil_on = 1, .gi_on = 1, .ssr_on = 1, .water_on = 1,
-        .vfx_on = 1, .wet_on = 1, .skin_on = 1, .fog_on = 1, .dof_on = 0,
-    };
+    VkOverhaulCfg c = {0};
+    c.enabled = 1;
+    c.debug_view = 0;
+    preset_into_cfg(&c, 2);   // Ultra (default preset)
     vk_overhaul_set_cfg(&c, save_ini);
 }
 
