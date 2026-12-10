@@ -278,6 +278,8 @@ static const char *const known[] = {
     "OVERHAUL",
     "OVERHAUL_AO",
     "OVERHAUL_AO_RADIUS",
+    "OVERHAUL_AUTO_BUDGET",
+    "OVERHAUL_AUTO_PRESET",
     "OVERHAUL_DOF",
     "OVERHAUL_FLAGS",
     "OVERHAUL_FOG",
@@ -674,6 +676,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"OVERHAUL_WATER", "overhaul"},
     {"OVERHAUL_WET", "overhaul"},
     {"OVERHAUL_SKIN", "overhaul"},
+    {"OVERHAUL_AUTO_PRESET", "overhaul"},
+    {"OVERHAUL_AUTO_BUDGET", "overhaul"},
 };
 
 // The settings the menu shows: the value in effect when the key is unset, and what the key accepts. The only place a
@@ -736,6 +740,7 @@ static const CfgMeta metas[] = {
     {"OVERHAUL_SKIN", "40", "0..100", LIVE},
     {"OVERHAUL_FOG", "45", "0..100", LIVE}, {"OVERHAUL_DOF", "45", "0..100", LIVE},
     {"OVERHAUL_FLAGS", "511", "0..1023", LIVE}, {"OVERHAUL_LOD_BIAS", "-50", "-100..0", RESTART},
+    {"OVERHAUL_AUTO_PRESET", "0", "0|1", LIVE}, {"OVERHAUL_AUTO_BUDGET", "150", "30..1000", LIVE},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE},
     {"FPS60", "1", "0|1", LIVE},

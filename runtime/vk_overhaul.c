@@ -108,6 +108,27 @@ static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     c->dof_on = pr->dof_on;
 }
 
+// --- Auto-preset ladder (6d) ---------------------------------------------------
+// Steps the preset up/down so the OVERHAUL passes' own GPU time tracks a budget
+// (default 1.50 ms). Deliberately gated on our own share, never total frame
+// time: the frame is GPU-bound by the game (Phase 14), so chasing total GPU
+// p95 would yo-yo against DLSS/game load. Only strength/step-count rungs
+// change (the preset table's effect toggles and strengths); resolution,
+// DLSS mode and history-affecting settings are never touched, so no history
+// reset is needed. Steps are +-1 preset, at most one per 90 frames, only
+// after 60 consecutive eligible frames; manual preset/slider changes pause
+// the ladder (it re-arms after the next 60 eligible frames at the new preset).
+// auto_preset=0 (default) = ladder off, zero behaviour change.
+static void auto_preset_step(void);
+static void auto_preset_note_manual(void);
+
+// Ring slot layout in qring (7 queries per frame, 4 frames = 28):
+//   0 main start, 1 main end, 2 water start, 3 dof start, 4 water end,
+//   5 vfx start, 6 vfx end.
+#define OVH_QRING_FRAMES 4
+#define OVH_QRING_QPF 7
+#define OVH_QRING_BASE(f) (((f) % OVH_QRING_FRAMES) * OVH_QRING_QPF)
+
 static struct {
     int cfg_loaded;
     volatile VkOverhaulCfg cfg;
@@ -172,6 +193,18 @@ static struct {
     int q_primed;
     VkQueryPool qpool2;   // 0 water start, 1 dof start, 2 water end, 3 vfx start, 4 vfx end
     int q2_w_primed, q2_v_primed;
+    // Timestamp ring for the auto-preset ladder: 4 slots x (main pair + water
+    // triple + vfx pair). Frame N's queries are read back once frame N+2 is
+    // recorded, so a slow GPU completion can never be read mid-write and a
+    // reset can never clobber an unread result (the old single pools reset
+    // every frame). Slot = frame_idx % 4; a slot is only reset when the
+    // previous frame's results for it have been consumed.
+    VkQueryPool qring;
+    float auto_ema_ms;        // EMA of total overhaul GPU ms (ladder input)
+    int auto_frames;          // consecutive ladder-eligible frames seen
+    int auto_cooldown;        // frames to wait after a step before the next
+    int auto_cur_preset;      // preset the ladder currently believes is applied
+    uint32_t auto_last_frame; // frame_idx of the last ladder decision
     uint32_t frame_idx;
     uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (diagnostics only)
 } O = {
@@ -200,6 +233,8 @@ static struct {
         .skin_on = 1,
         .fog_on = 1,
         .dof_on = 0,
+        .auto_preset = 0,
+        .auto_budget_100 = 150,
     },
 };
 
@@ -231,6 +266,8 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_FOG")) != NULL) O.cfg.fog_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_DOF")) != NULL) O.cfg.dof_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_LOD_BIAS")) != NULL) O.cfg.lod_bias_100 = clampi(atoi(s), -100, 0);
+    if ((s = cfg_get("TOTK_OVERHAUL_AUTO_PRESET")) != NULL) O.cfg.auto_preset = atoi(s) != 0;
+    if ((s = cfg_get("TOTK_OVERHAUL_AUTO_BUDGET")) != NULL) O.cfg.auto_budget_100 = clampi(atoi(s), 30, 1000);
     if ((s = cfg_get("TOTK_OVERHAUL_FLAGS")) != NULL) {
         unsigned f = (unsigned)atoi(s);
         O.cfg.ao_on    = (f & (1u << 0)) ? 1 : 0;
@@ -279,6 +316,8 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->dof_strength); cfg_set("TOTK_OVERHAUL_DOF", buf);
     snprintf(buf, sizeof buf, "%d", c->lod_bias_100); cfg_set("TOTK_OVERHAUL_LOD_BIAS", buf);
     snprintf(buf, sizeof buf, "%u", flags); cfg_set("TOTK_OVERHAUL_FLAGS", buf);
+    snprintf(buf, sizeof buf, "%d", c->auto_preset); cfg_set("TOTK_OVERHAUL_AUTO_PRESET", buf);
+    snprintf(buf, sizeof buf, "%d", c->auto_budget_100); cfg_set("TOTK_OVERHAUL_AUTO_BUDGET", buf);
 }
 
 int vk_overhaul_want_hook(void) {
@@ -323,6 +362,8 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.skin_on = c.skin_on ? 1 : 0;
     c.fog_on = c.fog_on ? 1 : 0;
     c.dof_on = c.dof_on ? 1 : 0;
+    c.auto_preset = c.auto_preset ? 1 : 0;
+    c.auto_budget_100 = clampi(c.auto_budget_100, 30, 1000);
     O.cfg = c;
     if (save_ini) save_cfg_ini(&c);
 }
@@ -343,6 +384,7 @@ void vk_overhaul_apply_preset(int preset, int save_ini) {
     vk_overhaul_get_cfg(&c);
     preset_into_cfg(&c, preset);
     vk_overhaul_set_cfg(&c, save_ini);
+    auto_preset_note_manual();
 }
 
 void vk_overhaul_reset_defaults(int save_ini) {
@@ -379,6 +421,91 @@ void vk_overhaul_get_stats(VkOverhaulStats *out) {
     out->dof_ms = O.stats.dof_ms;
     out->vfx_ms = O.stats.vfx_ms;
     out->frame_count = O.stats.frame_count;
+    out->preset_auto = (O.cfg.auto_preset && O.cfg.enabled) ? 1 : 0;
+    out->preset_auto_cur = O.auto_cur_preset;
+    out->preset_auto_ms = O.auto_ema_ms;
+}
+
+// Manual preset change: adopt it as the ladder's current rung and re-arm the
+// 60-frame settle before the ladder may step again. The EMA is kept (same
+// scene, new preset) so the ladder re-decides quickly but still needs the
+// full settle window at the new rung before acting.
+static void auto_preset_note_manual(void) {
+    O.auto_cur_preset = clampi(O.cfg.preset, 0, 4);
+    O.auto_frames = 0;
+    O.auto_cooldown = 0;
+}
+
+// Called once per frame from the main exec hook (before the cfg snapshot).
+// Reads the ring slot recorded two frames ago (the GPU has had a full frame
+// to finish it), updates the EMA of overhaul GPU time, and steps the preset
+// ladder when the EMA sits outside the budget band for a sustained window.
+// No-op (apart from keeping auto_cur_preset in sync) when the ladder is off.
+static void auto_preset_step(void) {
+    if (!O.qring || !O.ts_period_ns) return;
+    VkOverhaulCfg cfg;
+    vk_overhaul_get_cfg(&cfg);
+    if (!cfg.auto_preset || !cfg.enabled) {
+        O.auto_cur_preset = cfg.preset;
+        O.auto_frames = 0;
+        O.auto_cooldown = 0;
+        return;
+    }
+    if (cfg.preset != O.auto_cur_preset) {   // manual change (UI/ini) or first enable
+        O.auto_cur_preset = cfg.preset;
+        O.auto_frames = 0;
+        O.auto_cooldown = 0;
+    }
+    if (O.frame_idx < 3) return;   // no complete slot yet
+    uint32_t rf = O.frame_idx - 2;
+    uint32_t qb = OVH_QRING_BASE(rf);
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    // Interleaved layout (stride 2*8): ts[2*i] = value, ts[2*i+1] = availability
+    // bit for query i (same pattern as vk_astc.c's timestamp slots).
+    uint64_t ts[OVH_QRING_QPF * 2];
+    if (vkGetQueryPoolResults(c->device, O.qring, qb, OVH_QRING_QPF, sizeof ts, ts, sizeof(uint64_t) * 2,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS)
+        return;   // not available yet; try again next frame (slot not reset until frame+2 again)
+    // Availability is definitive: set iff the query was written since its
+    // last reset. Without this, a frame whose main hook never ran (overhaul
+    // toggled off mid-flight) would read back the previous occupant's
+    // perfectly-ordered stale timestamps and pollute the EMA. Main (0,1)
+    // must both be present; water (2,3,4) / VFX (5,6) contribute only when
+    // fully written, which is exactly what the overhaul spent.
+    if (!ts[1] || !ts[3]) return;
+    double k = (double)O.ts_period_ns * 1e-6;
+    if (!(ts[2] > ts[0])) return;
+    float main_ms = (float)((ts[2] - ts[0]) * k);
+    float water_ms = 0.0f, vfx_ms = 0.0f;
+    if (ts[5] && ts[7] && ts[9] && ts[8] > ts[4] && ts[6] >= ts[4] && ts[8] >= ts[6])
+        water_ms = (float)((ts[8] - ts[4]) * k);
+    if (ts[11] && ts[13] && ts[12] > ts[10])
+        vfx_ms = (float)((ts[12] - ts[10]) * k);
+    float total = main_ms + water_ms + vfx_ms;
+    if (total <= 0.0f) return;   // timestamps unavailable this frame; don't pollute the EMA
+    if (O.auto_frames == 0 && O.auto_cooldown == 0 && O.auto_ema_ms == 0.0f) O.auto_ema_ms = total;
+    else O.auto_ema_ms += 0.05f * (total - O.auto_ema_ms);
+    O.stats.preset_auto_ms = O.auto_ema_ms;
+    if (O.auto_cooldown > 0) { O.auto_cooldown--; return; }
+    if (++O.auto_frames < 60) return;
+    float budget = (float)cfg.auto_budget_100 * 0.01f;
+    int next = O.auto_cur_preset;
+    if (O.auto_ema_ms > budget * 1.15f && next > 0) next--;
+    else if (O.auto_ema_ms < budget * 0.65f && next < 4) next++;
+    if (next == O.auto_cur_preset) { O.auto_frames = 0; return; }   // at a rail or inside the band
+    VkOverhaulCfg nc;
+    vk_overhaul_get_cfg(&nc);
+    preset_into_cfg(&nc, next);
+    nc.auto_preset = cfg.auto_preset;          // keep the ladder armed
+    nc.auto_budget_100 = cfg.auto_budget_100;
+    vk_overhaul_set_cfg(&nc, 1);
+    O.auto_cur_preset = next;
+    O.auto_frames = 0;
+    O.auto_cooldown = 90;
+    O.auto_last_frame = O.frame_idx;
+    rt_log("vk_overhaul: auto preset %d -> %d (overhaul %.2f ms vs budget %.2f ms)",
+           cfg.preset, next, (double)O.auto_ema_ms, (double)budget);
 }
 
 void vk_overhaul_log_gbuffer(const VkExec *ex) {
@@ -770,6 +897,8 @@ static int init_overhaul(VkCtx *c) {
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool) != VK_SUCCESS) O.qpool = VK_NULL_HANDLE;
     qci.queryCount = 5;
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool2) != VK_SUCCESS) O.qpool2 = VK_NULL_HANDLE;
+    qci.queryCount = OVH_QRING_FRAMES * OVH_QRING_QPF;
+    if (vkCreateQueryPool(c->device, &qci, NULL, &O.qring) != VK_SUCCESS) O.qring = VK_NULL_HANDLE;
 
     rt_log("vk_overhaul: initialized (Phase 4: XeGTAO+SSIL, 8 MiB L2-Resident World-Space GI Cache, G-Buffer Albedo, VolFog, ts_period=%.2f ns)", O.ts_period_ns);
     return O.ok = 1;
@@ -811,6 +940,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     O.stats.width = j->scene.width;
     O.stats.height = j->scene.height;
     O.stats.frame_count = ++O.frame_idx;
+    auto_preset_step();   // reads the ring slot from two frames ago; may step the preset
 
     VkOverhaulCfg cfg;
     vk_overhaul_get_cfg(&cfg);
@@ -978,6 +1108,11 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     if (O.qpool) {
         vkCmdResetQueryPool(cb, O.qpool, 0, 2);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool, 0);
+    }
+    if (O.qring) {   // ring slot for this frame (read back in auto_preset_step)
+        uint32_t qb = OVH_QRING_BASE(O.frame_idx);
+        vkCmdResetQueryPool(cb, O.qring, qb, OVH_QRING_QPF);
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, qb + 0);
     }
 
     init_layout_if_needed(cb, &O.ao_t);
@@ -1288,6 +1423,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool, 1);
         O.q_primed = 1;
     }
+    if (O.qring) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 1);
 
     vk_texture_storage_written(j->scene.img);
     // FF13 Pitfall 1.4: stage-scoped barrier (no global ALL_COMMANDS_BIT stall)
@@ -1381,6 +1517,9 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
     if (O.qpool2) {
         vkCmdResetQueryPool(cb, O.qpool2, 0, 3);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 0);
+    }
+    if (O.qring) {   // water start (this frame's slot; the slot was reset in the main hook)
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 2);
     }
     init_layout_if_needed(cb, &O.water_t);
     init_layout_if_needed(cb, &O.water_meta_t);
@@ -1519,6 +1658,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
     }
 
     if (O.qpool2) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 1);
+    if (O.qring) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 3);
     // Optional Cinematic Bokeh DoF with sparse full-res thin-foliage edge repair & Link exemption (0.00 ms when Off)
     if (eff_dof > 0 && cfg.debug_view == 0 && O.pipe_dof) {
         if (ensure_target_fmt(c, &O.dof_tmp_t, w, h, color->format, "DoFTmp")) {
@@ -1584,6 +1724,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 2);
         O.q2_w_primed = 1;
     }
+    if (O.qring) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 4);
     ex->recorded += 10;
     vk_exec_draw_new_cb(ex);
     return (eff_water > 0 && dlss_mask_v != VK_NULL_HANDLE) ? 1 : 0;
@@ -1625,6 +1766,7 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
         vkCmdResetQueryPool(cb, O.qpool2, 3, 2);
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 3);
     }
+    if (O.qring) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 5);
 
     vkCmdFillBuffer(cb, O.vfx_flag_buf, 0, 16, 0);
     VkMemoryBarrier2 mb_clr = {
@@ -1725,6 +1867,7 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qpool2, 4);
         O.q2_v_primed = 1;
     }
+    if (O.qring) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, O.qring, OVH_QRING_BASE(O.frame_idx) + 6);
     vk_exec_draw_new_cb(ex);
 }
 
@@ -1755,6 +1898,7 @@ void vk_overhaul_release(void) {
     if (O.gi_mem) { vkFreeMemory(c->device, O.gi_mem, NULL); O.gi_mem = VK_NULL_HANDLE; }
     if (O.qpool) vkDestroyQueryPool(c->device, O.qpool, NULL);
     if (O.qpool2) vkDestroyQueryPool(c->device, O.qpool2, NULL);
+    if (O.qring) vkDestroyQueryPool(c->device, O.qring, NULL);
     if (O.pipe_ao) vkDestroyPipeline(c->device, O.pipe_ao, NULL);
     if (O.pipe_vol) vkDestroyPipeline(c->device, O.pipe_vol, NULL);
     if (O.pipe_comp) vkDestroyPipeline(c->device, O.pipe_comp, NULL);

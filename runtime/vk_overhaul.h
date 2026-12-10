@@ -40,6 +40,8 @@ typedef struct {
     int skin_on;
     int fog_on;
     int dof_on;
+    int auto_preset;      // 1 = ladder steps the preset from overhaul GPU time (see vk_overhaul.c)
+    int auto_budget_100;  // overhaul GPU budget in hundredths of a ms (150 = 1.50 ms)
 } VkOverhaulCfg;
 
 typedef struct {
@@ -56,6 +58,9 @@ typedef struct {
     float dof_ms;     // bokeh DoF (inside the water hook)
     float vfx_ms;     // post-particle GI / reflections
     uint32_t frame_count;
+    int preset_auto;        // 1 while the auto-preset ladder is driving
+    int preset_auto_cur;    // ladder's current preset (mirrors cfg.preset while driving)
+    float preset_auto_ms;   // EMA of overhaul GPU time the ladder decided on (0 = no decision yet)
 } VkOverhaulStats;
 
 // Always 1 so B10G11R11 scene color targets receive STORAGE_BIT at creation for live ON/OFF toggling.

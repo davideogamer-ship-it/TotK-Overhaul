@@ -80,6 +80,11 @@ extern "C" void tab_overhaul(float scale) {
             st.ssr_active ? "ON" : "OFF");
         ImGui::TextDisabled("GPU split: Main (AO/SSIL/GI/Fog/SSSR/Composite) %.2f | Water %.2f | DoF %.2f | VFX %.2f ms",
                             st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms);
+        if (st.preset_auto) {
+            ImGui::TextDisabled("Auto preset: %s (%.2f ms overhaul EMA, budget %.2f ms)",
+                                kPresetNames[st.preset_auto_cur >= 0 && st.preset_auto_cur < 5 ? st.preset_auto_cur : cfg.preset],
+                                (double)st.preset_auto_ms, (double)cfg.auto_budget_100 * 0.01);
+        }
     } else {
         ImGui::TextDisabled("Status: Waiting for 3D G-Buffer...  |  Live A/B Hotkey: INSERT");
     }
@@ -106,6 +111,19 @@ extern "C" void tab_overhaul(float scale) {
     }
     int p_idx = (cfg.preset >= 0 && cfg.preset < 5) ? cfg.preset : 2;
     ImGui::TextDisabled("%s", kPresetDescs[p_idx]);
+    {
+        bool ap = cfg.auto_preset != 0;
+        if (ImGui::Checkbox("Auto preset (steps preset to hold overhaul GPU budget)", &ap)) {
+            cfg.auto_preset = ap ? 1 : 0;
+            changed = true;
+        }
+        ImGui::BeginDisabled(!ap);
+        ImGui::Indent(28.0f);
+        if (ImGui::SliderInt("Auto budget", &cfg.auto_budget_100, 30, 1000, "%d (x0.01 ms)")) changed = true;
+        ImGui::Unindent(28.0f);
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Ladder moves +-1 preset, max once per 90 frames; manual changes pause it for 60 frames.");
+    }
 
     // --- Section 1: Lighting & Global Illumination ---
     section_header("Lighting & Global Illumination");
