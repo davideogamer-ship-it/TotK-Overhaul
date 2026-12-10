@@ -296,7 +296,7 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     else if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return "stencil only";
     uint64_t bytes = (uint64_t)w * h * d * f->bytes;
-    uint64_t est = ((uint64_t)h * (1 + 4ull * w * d) + 128) * (mode_of(f) == M_FLOAT ? 2 : 1);
+    uint64_t est = ((uint64_t)h * (1 + w * d) + 128) / 4 * (mode_of(f) == M_FLOAT ? 2 : 1);  // PNG-scale: raw bytes overstate a PNG ~4-8x and made the cap trip before the final passes
     if (menu_mode && !strcmp(name, "td")) return "menu test: depth skipped";
     if ((uint64_t)png_bytes + est > PNG_CAP) return "PNG cap reached";
     if ((uint64_t)inflight + bytes > INFLIGHT_CAP) return "too many copies in flight";
