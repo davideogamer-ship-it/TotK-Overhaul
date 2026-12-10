@@ -34,7 +34,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_MD = REPO_ROOT / "docs" / "phase1-agl-optical-diff.md"
 
 TOTK_ROMFS = Path(r"F:\Games\TOTK\romfs")
-OOT_ROMFS = Path(r"E:\Games\ZELDA OOT\LongshotLauncher-data\builds\stable\v3.2.0\romfs")
+from lsri_reader import LsriRomfs
+OOT_ROMFS = LsriRomfs()
 
 
 def flatten_aamp_params(lst: AampList, cmap: dict[int, str], prefix: str = "") -> dict[str, tuple[int, Any]]:
@@ -113,14 +114,14 @@ def main() -> int:
 
         codec = ZstdCodec()
         codec.load_zsdic_pack("totk", read_t("Pack/ZsDic.pack.zs"))
-        codec.load_zsdic_pack("oot", (OOT_ROMFS / "Pack" / "ZsDic.pack.zs").read_bytes())
+        codec.load_zsdic_pack("oot", OOT_ROMFS.read("Pack/ZsDic.pack.zs"))
 
         t_genvb_raw, t_dict = codec.decompress(read_t("Env/GameScene.Nin_NX_NVN.genvb.zs"), "totk")
-        o_genvb_raw, o_dict = codec.decompress((OOT_ROMFS / "Env" / "GameScene.Nin_Ounce_NVN2.genvb.zs").read_bytes(), "oot")
+        o_genvb_raw, o_dict = codec.decompress(OOT_ROMFS.read("Env/GameScene.Nin_Ounce_NVN2.genvb.zs"), "oot")
 
     t_sarc = parse_sarc(t_genvb_raw)
     o_sarc = parse_sarc(o_genvb_raw)
-    cmap = build_crc_map_from_oot_agl(OOT_ROMFS / "agl")
+    cmap = build_crc_map_from_oot_agl(OOT_ROMFS)
 
     md: list[str] = [
         "# Phase 1 Numerical Optical Parameter Diff: TotK (1.4.3) vs. Switch 2 OoT Remake",
@@ -134,15 +135,15 @@ def main() -> int:
 
     pairs = [
         ("SkyParam (`postfx/master_field.baglsky` vs. `SkyParam/MainField`)",
-         "postfx/master_field.baglsky", OOT_ROMFS / "agl/SkyParam/MainField.agl__SkyParam.bgyml"),
+         "postfx/master_field.baglsky", "agl/SkyParam/MainField.agl__SkyParam.bgyml"),
         ("BloomParam (`postfx/master_field.baglblm` vs. `BloomParam/MainField`)",
-         "postfx/master_field.baglblm", OOT_ROMFS / "agl/BloomParam/MainField.agl__BloomParam.bgyml"),
+         "postfx/master_field.baglblm", "agl/BloomParam/MainField.agl__BloomParam.bgyml"),
         ("DepthOfFieldParam (`postfx/master_field.bagldof` vs. `DepthOfFieldParam/MainField`)",
-         "postfx/master_field.bagldof", OOT_ROMFS / "agl/DepthOfFieldParam/MainField.agl__DepthOfFieldParam.bgyml"),
+         "postfx/master_field.bagldof", "agl/DepthOfFieldParam/MainField.agl__DepthOfFieldParam.bgyml"),
         ("ColorCorrectionParam (`postfx/master_field.baglccr` vs. `ColorCorrectionParam/MainField`)",
-         "postfx/master_field.baglccr", OOT_ROMFS / "agl/ColorCorrectionParam/MainField.agl__ColorCorrectionParam.bgyml"),
+         "postfx/master_field.baglccr", "agl/ColorCorrectionParam/MainField.agl__ColorCorrectionParam.bgyml"),
         ("ShadowPrePassParam (`postfx/common.baglshpp` vs. `ShadowPrePassParam/Common`)",
-         "postfx/common.baglshpp", OOT_ROMFS / "agl/ShadowPrePassParam/Common.agl__ShadowPrePassParam.bgyml"),
+         "postfx/common.baglshpp", "agl/ShadowPrePassParam/Common.agl__ShadowPrePassParam.bgyml"),
     ]
 
     for title, t_entry, o_path in pairs:
@@ -156,7 +157,7 @@ def main() -> int:
             leaf = full_k.rsplit(".", 1)[-1]
             t_by_leaf[leaf] = (full_k, pt, val)
 
-        o_byml = parse_byml(o_path.read_bytes())
+        o_byml = parse_byml(OOT_ROMFS.read(o_path))
         matched = 0
         changed = 0
         rows: list[str] = [

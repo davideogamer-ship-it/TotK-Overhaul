@@ -23,8 +23,10 @@ TOTK_ROMFS_DIR = Path(r"F:\Games\TOTK\romfs")
 TOTK_INDEX = TOTK_ROMFS_DIR / "index.json"
 TOTK_ROMFS_BIN = TOTK_ROMFS_DIR / "romfs.bin"
 
-OOT_BUILD_DIR = Path(r"E:\Games\ZELDA OOT\LongshotLauncher-data\builds\stable\v3.2.0")
-OOT_ROMFS_DIR = OOT_BUILD_DIR / "romfs"
+from lsri_reader import LsriRomfs
+
+OOT_ROMFS = LsriRomfs()
+
 
 
 def parse_sarc(data: bytes) -> dict[str, bytes]:
@@ -137,9 +139,8 @@ def main() -> int:
     totk_zsdic = read_totk("Pack/ZsDic.pack.zs")
     if totk_zsdic:
         zs.load_zsdic_pack("totk", totk_zsdic)
-    oot_zsdic_path = OOT_ROMFS_DIR / "Pack" / "ZsDic.pack.zs"
-    if oot_zsdic_path.is_file():
-        zs.load_zsdic_pack("oot", oot_zsdic_path.read_bytes())
+    if "Pack/ZsDic.pack.zs" in OOT_ROMFS:
+        zs.load_zsdic_pack("oot", OOT_ROMFS.read("Pack/ZsDic.pack.zs"))
 
     md: list[str] = [
         "# Phase 0 Audit: Switch 2 OoT Remake (Longshot v3.2.0) vs. TotK (1.4.3)",
@@ -157,8 +158,7 @@ def main() -> int:
 
     # Compare GameScene.genvb.zs
     totk_genvb_raw = read_totk("Env/GameScene.Nin_NX_NVN.genvb.zs")
-    oot_genvb_path = OOT_ROMFS_DIR / "Env" / "GameScene.Nin_Ounce_NVN2.genvb.zs"
-    oot_genvb_raw = oot_genvb_path.read_bytes() if oot_genvb_path.is_file() else None
+    oot_genvb_raw = OOT_ROMFS.read("Env/GameScene.Nin_Ounce_NVN2.genvb.zs") if "Env/GameScene.Nin_Ounce_NVN2.genvb.zs" in OOT_ROMFS else None
 
     for label, raw, pref in [("TotK `Env/GameScene.Nin_NX_NVN.genvb.zs`", totk_genvb_raw, "totk"),
                              ("OoT `Env/GameScene.Nin_Ounce_NVN2.genvb.zs`", oot_genvb_raw, "oot")]:
@@ -181,21 +181,24 @@ def main() -> int:
             md.append(f"- First 32 bytes: `{dec[:32].hex()}`")
         md.append("")
 
-    # Inventory OoT agl/*.bgyml
+    # Inventory OoT agl/*.bgyml (via LSRI romfs)
     md.append("### OoT `romfs/agl/` Inventory")
-    agl_dir = OOT_ROMFS_DIR / "agl"
-    if agl_dir.is_dir():
+    agl_files = [n for n in OOT_ROMFS.names() if n.startswith("agl/") and n.endswith(".bgyml")]
+    if agl_files:
         md.append("| Category | File Count | Sample File | BYML Ver | Key Count | Sample Keys |")
         md.append("| :--- | :---: | :--- | :---: | :---: | :--- |")
-        for sub in sorted(p for p in agl_dir.iterdir() if p.is_dir()):
-            files = sorted(sub.glob("*.bgyml"))
-            if not files:
-                continue
-            sample = next((f for f in files if "MainField" in f.name), files[0])
-            info = inspect_byml_header(sample.read_bytes())
+        cats: dict[str, list[str]] = {}
+        for n in agl_files:
+            parts = n.split("/")
+            cat = parts[1] if len(parts) > 2 else "(root)"
+            cats.setdefault(cat, []).append(n)
+        for cat in sorted(cats):
+            files = sorted(cats[cat])
+            sample_name = next((n for n in files if "MainField" in n), files[0])
+            info = inspect_byml_header(OOT_ROMFS.read(sample_name))
             keys_str = ", ".join(f"`{k}`" for k in list(info.get("sample_keys", []))[:8])
             md.append(
-                f"| `{sub.name}` | {len(files)} | `{sample.name}` | {info.get('version', '?')} | {info.get('key_count', 0)} | {keys_str} |"
+                f"| `{cat}` | {len(files)} | `{Path(sample_name).name}` | {info.get('version', '?')} | {info.get('key_count', 0)} | {keys_str} |"
             )
     md.append("")
 
@@ -217,8 +220,7 @@ def main() -> int:
         "",
     ])
     totk_app_raw = read_totk("Shader/ApplicationPackage.Nin_NX_NVN.release.sarc.zs")
-    oot_app_path = OOT_ROMFS_DIR / "Shader" / "ApplicationPackage.Nin_Ounce_NVN2.release.sarc.zs"
-    oot_app_raw = oot_app_path.read_bytes() if oot_app_path.is_file() else None
+    oot_app_raw = OOT_ROMFS.read("Shader/ApplicationPackage.Nin_Ounce_NVN2.release.sarc.zs") if "Shader/ApplicationPackage.Nin_Ounce_NVN2.release.sarc.zs" in OOT_ROMFS else None
 
     if totk_app_raw and oot_app_raw:
         totk_app_dec = zs.decompress(totk_app_raw, prefer="totk")
@@ -289,16 +291,16 @@ def main() -> int:
         "",
     ])
     totk_eff = next((k for k in totk_files if k.startswith("Effect/") and k.endswith(".esetb.byml.zs")), None)
-    oot_eff_files = sorted((OOT_ROMFS_DIR / "Effect").glob("*.esetb.byml.zs")) if (OOT_ROMFS_DIR / "Effect").is_dir() else []
+    oot_eff_files = [n for n in OOT_ROMFS.names() if n.startswith("Effect/") and n.endswith(".esetb.byml.zs")]
     if totk_eff:
         dec = zs.decompress(read_totk(totk_eff))
         info = inspect_byml_header(dec)
         md.append(f"- **TotK sample Effect (`{totk_eff}`):** BYML v{info.get('version')}, size={info.get('size'):,} B, keys={info.get('key_count')}")
     if oot_eff_files:
-        dec = zs.decompress(oot_eff_files[0].read_bytes())
+        dec = zs.decompress(OOT_ROMFS.read(oot_eff_files[0]))
         info = inspect_byml_header(dec)
-        md.append(f"- **OoT sample Effect (`{oot_eff_files[0].name}`):** BYML v{info.get('version')}, size={info.get('size'):,} B, keys={info.get('key_count')}")
-    md.append(f"- **OoT `Foliage/` subfolders:** {len([p for p in (OOT_ROMFS_DIR / 'Foliage').iterdir() if p.is_dir()]) if (OOT_ROMFS_DIR / 'Foliage').is_dir() else 0}")
+        md.append(f"- **OoT sample Effect (`{Path(oot_eff_files[0]).name}`):** BYML v{info.get('version')}, size={info.get('size'):,} B, keys={info.get('key_count')}")
+    md.append(f"- **OoT `Foliage/` subfolders:** {len(set(n.split('/')[1] for n in OOT_ROMFS.names() if n.startswith('Foliage/') and '/' in n[8:]))}")
     md.append(f"- **TotK `Foliage/` files in `index.json`:** {totk_top.get('Foliage', 0)}")
     md.append("")
 

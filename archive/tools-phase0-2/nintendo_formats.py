@@ -666,8 +666,8 @@ def run_self_test() -> int:
         print(f"[test] AAMP v2 round-trip PASS ({aamp_ok}/{aamp_ok} entries 100% structurally & value identical)")
 
         # BYML v7 smoke test on OoT SkyParam
-        sky_bgyml = Path(r"E:\Games\ZELDA OOT\LongshotLauncher-data\builds\stable\v3.2.0\romfs\agl\SkyParam\MainField.agl__SkyParam.bgyml")
-        parsed_sky = parse_byml(sky_bgyml.read_bytes())
+        from lsri_reader import LsriRomfs
+        parsed_sky = parse_byml(LsriRomfs().read("agl/SkyParam/MainField.agl__SkyParam.bgyml"))
         assert isinstance(parsed_sky, dict) and "MieScatteringCoeff" in parsed_sky
         print(f"[test] BYML v7 parse PASS (SkyParam keys={len(parsed_sky)})")
     return 0

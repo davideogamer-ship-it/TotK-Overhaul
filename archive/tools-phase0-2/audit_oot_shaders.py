@@ -14,7 +14,8 @@ from nintendo_formats import ZstdCodec, parse_sarc
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_MD = REPO_ROOT / "docs" / "phase2-oot-shader-audit.md"
 TOTK_ROMFS = Path(r"F:\Games\TOTK\romfs")
-OOT_ROMFS = Path(r"E:\Games\ZELDA OOT\LongshotLauncher-data\builds\stable\v3.2.0\romfs")
+from lsri_reader import LsriRomfs
+OOT_ROMFS = LsriRomfs()
 
 
 def bahs_names(buf: bytes) -> list[str]:
@@ -33,10 +34,10 @@ def main() -> int:
 
         codec = ZstdCodec()
         codec.load_zsdic_pack("totk", read_t("Pack/ZsDic.pack.zs"))
-        codec.load_zsdic_pack("oot", (OOT_ROMFS / "Pack" / "ZsDic.pack.zs").read_bytes())
+        codec.load_zsdic_pack("oot", OOT_ROMFS.read("Pack/ZsDic.pack.zs"))
 
         t_app = parse_sarc(codec.decompress(read_t("Shader/ApplicationPackage.Nin_NX_NVN.release.sarc.zs"), "totk")[0])
-        o_app = parse_sarc(codec.decompress((OOT_ROMFS / "Shader/ApplicationPackage.Nin_Ounce_NVN2.release.sarc.zs").read_bytes(), "oot")[0])
+        o_app = parse_sarc(codec.decompress(OOT_ROMFS.read("Shader/ApplicationPackage.Nin_Ounce_NVN2.release.sarc.zs"), "oot")[0])
 
     t_progs = set(bahs_names(t_app["AglShader.sharcb"])) | set(bahs_names(t_app["AglLightShader.sharcb"]))
     o_progs = set(bahs_names(o_app["AglShader.sharcb"]))

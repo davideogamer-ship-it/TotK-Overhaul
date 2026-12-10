@@ -36,7 +36,8 @@ from nintendo_formats import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOTK_ROMFS = Path(r"F:\Games\TOTK\romfs")
-OOT_ROMFS = Path(r"E:\Games\ZELDA OOT\LongshotLauncher-data\builds\stable\v3.2.0\romfs")
+from lsri_reader import LsriRomfs
+OOT_ROMFS = LsriRomfs()
 DEFAULT_OUT = REPO_ROOT / "run" / "mods" / "OoT_Switch2_Optical_Phase1"
 
 # Curated faithful optical-only keys (strictly excluding biome/tint colors and open-world range caps)
@@ -118,10 +119,10 @@ def main() -> int:
 
         codec = ZstdCodec()
         codec.load_zsdic_pack("totk", read_t("Pack/ZsDic.pack.zs"))
-        codec.load_zsdic_pack("oot", (OOT_ROMFS / "Pack" / "ZsDic.pack.zs").read_bytes())
+        codec.load_zsdic_pack("oot", OOT_ROMFS.read("Pack/ZsDic.pack.zs"))
 
         t_genvb_raw, t_dict = codec.decompress(read_t("Env/GameScene.Nin_NX_NVN.genvb.zs"), "totk")
-        o_genvb_raw, _o_dict = codec.decompress((OOT_ROMFS / "Env" / "GameScene.Nin_Ounce_NVN2.genvb.zs").read_bytes(), "oot")
+        o_genvb_raw, _o_dict = codec.decompress(OOT_ROMFS.read("Env/GameScene.Nin_Ounce_NVN2.genvb.zs"), "oot")
 
     orig_sarc = parse_sarc(t_genvb_raw)
     mod_sarc = dict(orig_sarc)
@@ -137,7 +138,7 @@ def main() -> int:
 
     if args.profile in ("faithful", "sky-only"):
         sky_doc = parse_aamp(mod_sarc["postfx/master_field.baglsky"])
-        oot_sky = parse_byml((OOT_ROMFS / "agl/SkyParam/MainField.agl__SkyParam.bgyml").read_bytes())
+        oot_sky = parse_byml(OOT_ROMFS.read("agl/SkyParam/MainField.agl__SkyParam.bgyml"))
         sky_changes = patch_aamp_floats(sky_doc, oot_sky, SKY_OPTICAL_KEYS, blend)
         mod_sarc["postfx/master_field.baglsky"] = pack_aamp(sky_doc)
         manifest["modified_entries"].append("postfx/master_field.baglsky")
@@ -151,7 +152,7 @@ def main() -> int:
 
     if args.profile in ("faithful", "bloom-only"):
         blm_doc = parse_aamp(mod_sarc["postfx/master_field.baglblm"])
-        oot_blm = parse_byml((OOT_ROMFS / "agl/BloomParam/MainField.agl__BloomParam.bgyml").read_bytes())
+        oot_blm = parse_byml(OOT_ROMFS.read("agl/BloomParam/MainField.agl__BloomParam.bgyml"))
         blm_changes = patch_aamp_floats(blm_doc, oot_blm, BLOOM_OPTICAL_KEYS, blend)
         mod_sarc["postfx/master_field.baglblm"] = pack_aamp(blm_doc)
         manifest["modified_entries"].append("postfx/master_field.baglblm")
