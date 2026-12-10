@@ -149,6 +149,7 @@ bool gi_segment_visible(vec3 wFrom, vec3 wTo) {
     if (P0.x < 0.0 || P0.y < 0.0 || P0.x >= pc.extra.x || P0.y >= pc.extra.y) return true;
     if (P1.x < 0.0 || P1.y < 0.0 || P1.x >= pc.extra.x || P1.y >= pc.extra.y) return true;
     float steps = clamp(len / 4.0, 2.0, 16.0);
+    int blocked = 0;
     for (int i = 1; i <= 16; i++) {
         if (float(i) > steps) break;
         float f = float(i) / (steps + 1.0);
@@ -156,9 +157,13 @@ bool gi_segment_visible(vec3 wFrom, vec3 wTo) {
         vec3 vseg = mix(vf, vt, f);
         float zseg = -vseg.z;
         vec2 mm = texelFetch(hiz_pyr, clamp(ivec2(floor(P * 0.5)), ivec2(0), ivec2(pc.extra.xy * 0.5) - 1), 0).xy;
-        if (mm.y > 0.01 && mm.y < zseg - max(0.06, zseg * 0.01)) return false;
+        if (mm.y > 0.01 && mm.y < zseg - max(0.06, zseg * 0.01)) blocked++;
     }
-    return true;
+    // Require sustained occlusion: a real wall blocks every sample along the
+    // segment, while silhouette-edge cells (e.g. a moving character's own
+    // depth near the segment start) block at most one. Single-sample hits
+    // were flipping probe weights frame-to-frame (Link ghosting).
+    return blocked < 2;
 }
 
 vec3 eval_gi_cache(vec3 p, vec3 n, float z, float noise_a, float noise_r) {

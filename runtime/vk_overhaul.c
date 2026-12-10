@@ -173,7 +173,7 @@ static struct {
     VkQueryPool qpool2;   // 0 water start, 1 dof start, 2 water end, 3 vfx start, 4 vfx end
     int q2_w_primed, q2_v_primed;
     uint32_t frame_idx;
-    uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (exec hook); water hook skips rebuild
+    uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (diagnostics only)
 } O = {
     .cfg = {
         .enabled = 1,
@@ -1417,7 +1417,7 @@ void vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecT
     };
     VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
 
-    if ((eff_water > 0 || cfg.debug_view == 15) && !(O.hiz_built_frame == O.frame_idx && depth->img == O.frame_depth_img)) {
+    if (eff_water > 0 || cfg.debug_view == 15) {
         // Build 5-mip linear view-Z Min-Z pyramid from D32F depth (~0.07 ms on RTX 4070).
         // Skipped when the exec hook already built it this frame (Phase 15).
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
