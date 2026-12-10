@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Compile runtime/shaders/overhaul_*.comp into runtime/overhaul_*_spv.h."""
+"""Compile runtime/shaders/overhaul_*.comp into runtime/overhaul_*_spv.h.
+
+Generated headers are gitignored; run this after editing an overhaul shader.
+Compiler resolution: $GLSLANG / $GLSLC, then glslc/glslangValidator/glslang on
+PATH, then a repo-local tools/glslang/bin/glslang.exe if present.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -14,17 +20,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SHADER_DIR = REPO_ROOT / "runtime" / "shaders"
 RUNTIME_DIR = REPO_ROOT / "runtime"
 
-LOCAL_GLSLANG = Path(r"C:\Users\migue\Desktop\Upscale programs\Projects\WhiteRecomp-Overhaul\tools\glslang\bin\glslang.exe")
-
 
 def find_compiler() -> tuple[str, str]:
-    if LOCAL_GLSLANG.is_file():
-        return "glslang", str(LOCAL_GLSLANG)
+    for env in ("GLSLC", "GLSLANG"):
+        v = os.environ.get(env)
+        if v and Path(v).is_file():
+            return ("glslc" if "glslc" in Path(v).name.lower() else "glslang"), v
     for name in ("glslc", "glslangValidator", "glslang"):
         p = shutil.which(name)
         if p:
             return ("glslc" if name == "glslc" else "glslang"), p
-    sys.exit("No glslang/glslc found on disk or PATH.")
+    local = REPO_ROOT / "tools" / "glslang" / "bin" / "glslang.exe"
+    if local.is_file():
+        return "glslang", str(local)
+    sys.exit("No glslang/glslc found: set GLSLANG/GLSLC, install shaderc, or drop glslang.exe in tools/glslang/bin/.")
 
 
 def emit_header(src: Path, words: list[int]) -> str:

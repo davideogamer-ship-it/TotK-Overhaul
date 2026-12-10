@@ -67,6 +67,28 @@ def collect_lifted_objects() -> list[Path]:
     return objs
 
 
+def ensure_overhaul_shaders() -> None:
+    """Regenerate runtime/overhaul_*_spv.h when stale (headers are gitignored)."""
+    import hashlib
+
+    def src_hash(src):
+        data = src.read_bytes().replace(bytes([13, 10]), bytes([10]))
+        return hashlib.sha256(data).hexdigest()
+
+    stale = []
+    for src in sorted((RUNTIME / "shaders").glob("overhaul_*.comp")):
+        hdr = RUNTIME / f"{src.stem}_spv.h"
+        if not hdr.is_file() or ("// source sha256 " + src_hash(src)) not in hdr.read_text(encoding="utf-8"):
+            stale.append(src)
+    if not stale:
+        return
+    script = REPO_ROOT / "tools" / "build_overhaul_shaders.py"
+    print(f"build_overhaul: regenerating {len(stale)} stale overhaul shader header(s)...")
+    res = subprocess.run([sys.executable, str(script)], check=False)
+    if res.returncode != 0:
+        sys.exit(f"Shader header regeneration failed ({script}); fix the GLSL compiler setup and retry.")
+
+
 def emit_ninja() -> Path:
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     ninja_path = BUILD_DIR / "build.ninja"
@@ -177,6 +199,7 @@ def emit_ninja() -> Path:
 
 def main() -> int:
     t0 = time.perf_counter()
+    ensure_overhaul_shaders()
     emit_ninja()
     res = subprocess.run([str(NINJA), "-C", str(BUILD_DIR)], check=False)
     dt = time.perf_counter() - t0
