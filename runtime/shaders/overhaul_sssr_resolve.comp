@@ -114,5 +114,8 @@ void main() {
         }
     }
 
-    imageStore(ssr_hist_out, px, vec4(max(from_reinhard(out_r), vec3(0.0)), conf));
+    // Same vacated-pixel pollution as composite: never store character
+    // reflections into history (conf=0 makes readers fall back to current).
+    float out_conf = is_char ? 0.0 : conf;
+    imageStore(ssr_hist_out, px, vec4(max(from_reinhard(out_r), vec3(0.0)), out_conf));
 }

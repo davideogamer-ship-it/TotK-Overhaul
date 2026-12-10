@@ -347,7 +347,12 @@ void main() {
                 }
             }
         }
-        imageStore(ao_hist_out, px, vec4(max(filt.rgb, vec3(0.0)), clamp(filt.a, 0.0, 1.0)));
+        // History writes at character pixels must be neutral: reads are gated
+        // !is_char, but the background pixel Link vacates next frame reprojects
+        // into this texel and would blend his stale AO/SSIL (ghost silhouette).
+        vec4 hist_write = is_char ? vec4(0.0, 0.0, 0.0, 1.0)
+                                  : vec4(max(filt.rgb, vec3(0.0)), clamp(filt.a, 0.0, 1.0));
+        imageStore(ao_hist_out, px, hist_write);
         ao_val = mix(1.0, filt.a, pc.proj.w);
         ssil_val = filt.rgb;
     } else {
