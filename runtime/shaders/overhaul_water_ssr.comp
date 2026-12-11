@@ -72,7 +72,7 @@ vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
             if (age <= ttl) {
                 vec2 rg = unpackHalf2x16(e.y);
                 vec2 bw = unpackHalf2x16(e.z);
-                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
                 return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
             }
         }

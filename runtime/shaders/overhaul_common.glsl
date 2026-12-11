@@ -11,6 +11,17 @@ const uint GI_BUCKET_MASK = 524284u;
 const uint GI_TTL_FRAMES = 1200u;
 const uint GI_VFX_TTL_FRAMES = 12u;
 
+// VFX cell reader envelope (6c cheap alternative): quadratic ease-out over the
+// 12-frame TTL instead of a linear ramp. Same endpoints (1 at age 0, 0 at TTL)
+// and same TTL, so persistence semantics are unchanged - only the death curve
+// is smoother: the tail approaches zero gently instead of cutting off, which
+// removes the visible pop when a dying fire's light expires. No cell-format
+// change; writers still stamp frame*2|is_vfx exactly as before.
+float gi_vfx_fade(uint age) {
+    float t = clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0);
+    return t * t;
+}
+
 uint gi_pcg_hash(uint v) {
     uint state = v * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;

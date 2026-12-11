@@ -55,7 +55,7 @@ f16vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
             if (age <= ttl) {
                 vec2 rg = unpackHalf2x16(e.y);
                 vec2 bw = unpackHalf2x16(e.z);
-                float fade = is_vfx ? clamp(1.0 - float(age) / float(GI_VFX_TTL_FRAMES), 0.0, 1.0) : 1.0;
+                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
                 return max(f16vec3(rg.x, rg.y, bw.x), f16vec3(0.0hf)) * float16_t(bw.y * fade);
             }
         }
