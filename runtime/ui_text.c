@@ -68,6 +68,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_PERF_OVERLAY_DESC] = "Frame rate in the top right corner. Full adds frame times with a graph, CPU, GPU and "
                                   "memory load, temperatures and the render thread's waits. F10 cycles the modes.",
     [UI_MENU_PERF_OFF] = "Off", [UI_MENU_PERF_FPS] = "FPS", [UI_MENU_PERF_FULL] = "Full",
+    [UI_MENU_ALPHA] = "Menu transparency",
+    [UI_MENU_ALPHA_DESC] = "How see-through the settings menu is (100% = opaque). Lower it to watch the game behind the panel while you adjust sliders. Applies immediately.",
     // printf format of the overlay line in FPS mode: the frame rate
     [UI_PERF_LINE_FPS] = "%.0f fps",
     [UI_PERF_LINE_FPS_GEN] = "%.0f fps drawn, %.0f shown",

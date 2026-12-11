@@ -2885,10 +2885,15 @@ static const float *pcss_params(void) {
         float srch = (float)cfg_int("TOTK_PCSS_SEARCH");
         if (srch > 0) { if (srch > 20) srch = 20; p[3] = srch / 960.0f; }
         {
-            static float last[3] = {-1, -1, -1};
-            if (pct && ((float)pct != last[0] || p[0] != last[1] || p[2] != last[2]))
+            // Log only on a real change of the user-facing values. (p[0] float
+            // equality flickered on every cfg bump while the menu was open --
+            // 105 identical lines in one session log. pct + texel radii are
+            // the integers the user actually moved.)
+            static int last_pct = -1;
+            static float last_mxr = -1, last_srch = -1;
+            if (pct && (pct != last_pct || mxr != last_mxr || srch != last_srch))
                 rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g, maxR %.1f tex, search %.1f tex)", pct, p[0], p[2] * 960.0f, p[3] * 960.0f);
-            last[0] = (float)pct; last[1] = p[0]; last[2] = p[2];
+            last_pct = pct; last_mxr = mxr; last_srch = srch;
         }
     }
     return p;

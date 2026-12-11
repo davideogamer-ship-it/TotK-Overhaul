@@ -1075,7 +1075,11 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         !ensure_target(c, &O.ssr_raw_t, ssr_w, ssr_h, "SSSR-Raw") ||
         !ensure_target(c, &O.ssr_hist_t[0], ssr_w, ssr_h, "SSSR-Hist0") ||
         !ensure_target(c, &O.ssr_hist_t[1], ssr_w, ssr_h, "SSSR-Hist1")) return;
-    int want_vis = (cfg.vis_mode != 0 && cfg.shadow_gate > 0 && O.pipe_vis);
+    // Debug 16 builds the buffer even at gate 0 / vis_mode 0 so the view is
+    // never silently greyscale: the gate slider must not change what the
+    // debug view shows, only what the gates consume (meta bit4 still gates
+    // consumer channel selection on vis_mode + gate > 0 below).
+    int want_vis = ((cfg.vis_mode != 0 && cfg.shadow_gate > 0) || cfg.debug_view == 16) && O.pipe_vis;
     if (want_vis && !ensure_target(c, &O.vis_t, j->scene.width, j->scene.height, "SunVis")) want_vis = 0;
 
     O.stats.ao_w = ao_w; O.stats.ao_h = ao_h;
@@ -1128,7 +1132,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     u->meta[1] = cam_valid ? 1u : 0u;
     u->meta[2] = gbuf1_v ? 1u : 0u;
     u->meta[3] = (gbuf0_v ? 1u : 0u) | (gbuf3_v ? 2u : 0u) | (O.prev_vp_valid ? 8u : 0u) |
-                 (want_vis ? 16u : 0u);  // bit4: sun_vis sampler holds the unified vis buffer (.b combined); set only when the buffer actually built
+                 ((want_vis && cfg.vis_mode != 0 && cfg.shadow_gate > 0) ? 16u : 0u) |  // bit4: gates read .b combined
+                 (want_vis ? 32u : 0u);  // bit5: vis buffer built (debug 16 reads it even at gate 0)
     memcpy(u->prev_vp, O.prev_cam_vp, sizeof u->prev_vp);
     u->p5_cfg[0] = (float)eff_ssr * 0.01f;
     u->p5_cfg[1] = (float)eff_wet * 0.01f;
@@ -1137,7 +1142,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     u->p5_extra[0] = (float)eff_water * 0.01f;
     u->p5_extra[1] = (float)cfg.debug_view;
     u->p5_extra[2] = (float)cfg.shadow_gate * 0.01f;   // shadow integration strength; 0 = exact legacy behaviour
-    u->p5_extra[3] = (sun_v || want_vis) ? 1.0f : 0.0f;  // 1 when a sun-visibility source exists (raw target, or the unified buffer built from it)
+    u->p5_extra[3] = (sun_v || (want_vis && cfg.vis_mode != 0 && cfg.shadow_gate > 0)) ? 1.0f : 0.0f;  // gate presence: raw target, or unified buffer actually gating
 
     // Phase 7: CPU Biome / Elevation & Time-of-Day Optical Controller (zero GPU cost)
     float sun_vy = 0.45f;
@@ -1368,9 +1373,12 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         VkDependencyInfo dep_vis = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_vis};
         vkCmdPipelineBarrier2(cb, &dep_vis);
         // Consumers read .b (combined) through the same sampler slot; shaders
-        // select the channel via vis_mode/p5_extra so mode 0 stays legacy.
-        di_sun = (VkDescriptorImageInfo){O.samp_linear, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
-        vis_active = 1;
+        // select the channel via meta bit4 so mode 0 / gate 0 stays legacy.
+        // A debug-16-only build (gate 0) leaves di_sun on the raw target.
+        if (cfg.vis_mode != 0 && cfg.shadow_gate > 0) {
+            di_sun = (VkDescriptorImageInfo){O.samp_linear, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
+            vis_active = 1;
+        }
     }
 
     // --- Pass 1A: LDS Visibility-Bitmask XeGTAO + SSIL + World-Space GI Query (with real G-Buffer normals) ---

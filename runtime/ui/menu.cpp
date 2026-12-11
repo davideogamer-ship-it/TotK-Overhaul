@@ -1223,6 +1223,7 @@ static void tab_menu(float scale) {
                                      UI_MENU_LANGNAME_VI};
     opt_choice("TOTK_MENU_LANG", UI_MENU_MENU_LANG, langs, sizeof langs / sizeof *langs, UI_MENU_MENU_LANG_DESC);
     opt_toggle("TOTK_DISCORD_RPC", UI_MENU_DISCORD_RPC, UI_MENU_DISCORD_RPC_DESC);
+    opt_slider("TOTK_MENU_ALPHA", UI_MENU_ALPHA, 30, 100, UI_MENU_ALPHA_DESC, 5, "%.0f %%");
     opt_end();
 }
 
@@ -1574,6 +1575,14 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     float ww = fminf(w * 0.88f, 1400 * scale), wh = fminf(h * 0.86f, 820 * scale);
     ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
+    // Menu transparency (TOTK_MENU_ALPHA, default 100 = opaque): one float,
+    // zero extra passes -- ImGui blends the window background with alpha.
+    {
+        float ma = (float)cfg_int("TOTK_MENU_ALPHA") * 0.01f;
+        if (ma < 0.3f) ma = 0.3f;
+        if (ma > 1.0f) ma = 1.0f;
+        ImGui::SetNextWindowBgAlpha(ma);
+    }
     ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", menu_text(UI_MENU_TITLE));
