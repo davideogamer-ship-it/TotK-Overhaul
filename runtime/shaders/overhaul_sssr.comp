@@ -18,6 +18,7 @@ OVERHAUL_GICAM_PREFIX(6)
 } gi_ubo;
 #include "overhaul_depth.glsl"
 layout(binding = 7) uniform sampler2D hiz_pyr;  // RG32F min/max view-Z pyramid (full_view); has_hiz=0 -> unused
+layout(binding = 8) uniform sampler2D sun_vis;  // half-res lighting target (.a = sun visibility); dummy-bound when unavailable
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
@@ -91,6 +92,16 @@ vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
     return vec4(0.0);
 }
 
+// Shadow integration (opt-in): scale SSR confidence by the game's sun
+// visibility at the receiver. p5_extra[2] = strength (0 = legacy), [3] = sun
+// target present. Floor 0.25 keeps ambient reflection alive in shadow.
+float ssr_shadow_gate(vec2 uv) {
+    float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
+    if (strength <= 0.001 || gi_ubo.p5_extra[3] < 0.5) return 1.0;
+    float vis = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+    return mix(1.0, 0.25 + 0.75 * vis, strength);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
@@ -134,7 +145,7 @@ void main() {
             vec4 fb = gi_lookup(wPos + rW * (gi_cell_size(lod) * 2.2), -rW, lod, gi_ubo.meta.x);
             if (fb.a > 0.001) { refl_fb = fb.rgb; conf_fb = fb.a * 0.55; }
         }
-        imageStore(ssr_out, px, vec4(refl_fb, conf_fb));
+        imageStore(ssr_out, px, vec4(refl_fb, conf_fb * ssr_shadow_gate(uv)));
         return;
     }
 
@@ -277,5 +288,5 @@ void main() {
         }
     }
 
-    imageStore(ssr_out, px, vec4(max(refl, vec3(0.0)), conf));
+    imageStore(ssr_out, px, vec4(max(refl, vec3(0.0)), conf * ssr_shadow_gate(uv)));
 }

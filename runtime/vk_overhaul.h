@@ -44,6 +44,7 @@ typedef struct {
     int auto_budget_100;  // overhaul GPU budget in hundredths of a ms (150 = 1.50 ms)
     int lexp_on;          // 1 = local exposure pass runs post-DLAA (default 0; OoT ships its version disabled too)
     int lexp_strength;    // 0..100 (%) master strength of the local EV correction
+    int shadow_gate;      // 0..100 (%): scales sun-driven overhaul additions (SSIL/SSR/transmission/skin) by game sun visibility; 0 = off (default)
 } VkOverhaulCfg;
 
 typedef struct {

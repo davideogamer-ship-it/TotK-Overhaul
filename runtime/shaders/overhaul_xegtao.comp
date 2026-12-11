@@ -20,6 +20,7 @@ OVERHAUL_GICAM_PREFIX(4)
 layout(binding = 5) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
 layout(binding = 6) uniform sampler2D hiz_pyr;             // RG32F min/max view-Z pyramid (full_view); unused when has_hiz=0
 layout(binding = 7) uniform sampler2D gbuf0;                // color[0] classes (character exclusion for GI visibility)
+layout(binding = 8) uniform sampler2D sun_vis;              // half-res lighting target (.a = sun visibility); dummy-bound when unavailable
 
 layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_radius_m
@@ -340,6 +341,17 @@ void main() {
 
         ao = (ao_w_sum > 1e-4) ? clamp(ao_sum / ao_w_sum, 0.0, 1.0) : 1.0;
         ssil = (vec3(ssil_sum) / float(num_slices)) * (pc.cfg.y * 0.75);
+        // Shadow integration (opt-in): the screen-space SSIL gather is fed by
+        // already-lit (sun-bounced) colour, so in the game's shadow it must
+        // dim with the same visibility. Floor 0.30 keeps ambient bounce.
+        // AO and the world-space GI term below are deliberately NOT gated.
+        {
+            float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
+            if (strength > 0.001 && gi_ubo.p5_extra[3] > 0.5) {
+                float vis = clamp(textureLod(sun_vis, snapped_uv(px), 0.0).a, 0.0, 1.0);
+                ssil *= mix(1.0, 0.30 + 0.70 * vis, strength);
+            }
+        }
     }
 
     // 1x4 Intra-Warp Subgroup GI Cache Reuse with rotating leader (zero LDS, zero barrier, 1-cycle SHFL.IDX!)

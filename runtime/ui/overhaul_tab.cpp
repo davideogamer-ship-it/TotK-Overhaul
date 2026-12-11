@@ -156,6 +156,8 @@ extern "C" void tab_overhaul(float scale) {
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
     if (effect_row("lexp", "Local Exposure (post-DLAA)", &cfg.lexp_on, &cfg.lexp_strength, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Bilateral local EV vs fixed mid-grey, +-1 EV clamp; off by default (OoT ships its version disabled).");
+    if (ImGui::SliderInt("Shadow integration (sun gate)", &cfg.shadow_gate, 0, 100, "%d%%")) changed = true;
+    ImGui::TextDisabled("Scales overhaul SSIL/SSR/transmission/skin by the game sun visibility; 0 = off.");
     {
         float lod_f = (float)cfg.lod_bias_100 * 0.01f;
         if (ImGui::SliderFloat("Texture Mip LOD Bias (next start)", &lod_f, -1.00f, 0.00f, "%.2f")) {

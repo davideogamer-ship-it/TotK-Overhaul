@@ -238,6 +238,7 @@ static struct {
         .auto_budget_100 = 150,
         .lexp_on = 0,
         .lexp_strength = 50,
+        .shadow_gate = 0,
     },
 };
 
@@ -273,6 +274,7 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_AUTO_BUDGET")) != NULL) O.cfg.auto_budget_100 = clampi(atoi(s), 30, 1000);
     if ((s = cfg_get("TOTK_OVERHAUL_LEXP")) != NULL) O.cfg.lexp_on = atoi(s) != 0;
     if ((s = cfg_get("TOTK_OVERHAUL_LEXP_STRENGTH")) != NULL) O.cfg.lexp_strength = clampi(atoi(s), 0, 100);
+    if ((s = cfg_get("TOTK_OVERHAUL_SHADOW_GATE")) != NULL) O.cfg.shadow_gate = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_FLAGS")) != NULL) {
         unsigned f = (unsigned)atoi(s);
         O.cfg.ao_on    = (f & (1u << 0)) ? 1 : 0;
@@ -325,6 +327,7 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->auto_budget_100); cfg_set("TOTK_OVERHAUL_AUTO_BUDGET", buf);
     snprintf(buf, sizeof buf, "%d", c->lexp_on); cfg_set("TOTK_OVERHAUL_LEXP", buf);
     snprintf(buf, sizeof buf, "%d", c->lexp_strength); cfg_set("TOTK_OVERHAUL_LEXP_STRENGTH", buf);
+    snprintf(buf, sizeof buf, "%d", c->shadow_gate); cfg_set("TOTK_OVERHAUL_SHADOW_GATE", buf);
 }
 
 int vk_overhaul_want_hook(void) {
@@ -373,6 +376,7 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.auto_budget_100 = clampi(c.auto_budget_100, 30, 1000);
     c.lexp_on = c.lexp_on ? 1 : 0;
     c.lexp_strength = clampi(c.lexp_strength, 0, 100);
+    c.shadow_gate = clampi(c.shadow_gate, 0, 100);
     O.cfg = c;
     if (save_ini) save_cfg_ini(&c);
 }
@@ -862,11 +866,11 @@ static int init_overhaul(VkCtx *c) {
     typedef struct { const char *types; const uint32_t *spv; size_t spv_bytes;
                      VkDescriptorSetLayout *dsl; VkPipelineLayout *lay; VkPipeline *pipe; } OvhPipeDef;
     static const OvhPipeDef kPipes[] = {
-        {"SSIBUSSS",     overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
+        {"SSIBUSSSS",    overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
         {"SSIBU",        overhaul_volumetric_spv,   sizeof overhaul_volumetric_spv,   &O.dsl_vol,        &O.lay_vol,        &O.pipe_vol},
         {"SISSSSSSBUSSI", overhaul_composite_spv,   sizeof overhaul_composite_spv,    &O.dsl_comp,       &O.lay_comp,       &O.pipe_comp},
         {"SSBUSS",       overhaul_gi_cache_spv,     sizeof overhaul_gi_cache_spv,     &O.dsl_gi,         &O.lay_gi,         &O.pipe_gi},
-        {"SSSSIBUS",     overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
+        {"SSSSIBUSS",    overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
         {"SSISSU",       overhaul_sssr_resolve_spv, sizeof overhaul_sssr_resolve_spv, &O.dsl_ssr_res,    &O.lay_ssr_res,    &O.pipe_ssr_res},
         {"SIU",          overhaul_hiz_spv,          sizeof overhaul_hiz_spv,          &O.dsl_hiz,        &O.lay_hiz,        &O.pipe_hiz},
         {"SSSSSIBUSI",  overhaul_water_ssr_spv,    sizeof overhaul_water_ssr_spv,    &O.dsl_water_ssr,  &O.lay_water_ssr,  &O.pipe_water_ssr},
@@ -1051,8 +1055,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     u->p5_cfg[3] = (float)tier;
     u->p5_extra[0] = (float)eff_water * 0.01f;
     u->p5_extra[1] = (float)cfg.debug_view;
-    u->p5_extra[2] = 0.0f;
-    u->p5_extra[3] = 0.0f;
+    u->p5_extra[2] = (float)cfg.shadow_gate * 0.01f;   // shadow integration strength; 0 = exact legacy behaviour
+    u->p5_extra[3] = sun_v ? 1.0f : 0.0f;              // 1 when the game's half-res sun-visibility target was captured this frame
 
     // Phase 7: CPU Biome / Elevation & Time-of-Day Optical Controller (zero GPU cost)
     float sun_vy = 0.45f;
@@ -1240,6 +1244,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     // Valid fallback view when Hi-Z was not built (shaders gate on has_hiz).
     VkDescriptorImageInfo di_hiz_full = {O.samp_nearest, (hiz_has > 0.5f && O.hiz.full_view) ? O.hiz.full_view : depth_v, VK_IMAGE_LAYOUT_GENERAL};
 
+    VkDescriptorImageInfo di_sun = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+
     // --- Pass 1A: LDS Visibility-Bitmask XeGTAO + SSIL + World-Space GI Query (with real G-Buffer normals) ---
     VkDescriptorImageInfo di_depth_n = {O.samp_nearest, depth_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_scene_s = {O.samp_linear, scene_v, VK_IMAGE_LAYOUT_GENERAL};
@@ -1254,7 +1260,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             (float)ao_w, (float)ao_h, 1.0f / (float)ao_w, 1.0f / (float)ao_h,
             (float)j->scene.width, (float)j->scene.height, (tier == 0) ? 2.0f : 1.0f, hiz_has,
         };
-        VkWriteDescriptorSet w_ao[8] = {
+        VkWriteDescriptorSet w_ao[9] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_scene_s},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_w},
@@ -1263,15 +1269,15 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_ao);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ao, 0, 8, w_ao);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ao, 0, 9, w_ao);
         vkCmdPushConstants(cb, O.lay_ao, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ao, pc_ao);
         vkCmdDispatch(cb, (ao_w + 15) / 16, (ao_h + 15) / 16, 1);
     }
 
     // --- Pass 1B: Quarter-Res Volumetric Fog & Sun-Shafts (CONCURRENT with Pass 1A, zero barrier between!) ---
-    VkDescriptorImageInfo di_sun = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_vol_w = {VK_NULL_HANDLE, O.vol_t.view, VK_IMAGE_LAYOUT_GENERAL};
     if (eff_fog > 0 || cfg.debug_view == 5) {
         float pc_vol[16] = {
@@ -1301,7 +1307,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             (float)O.hiz.w, (float)O.hiz.h, hiz_has, 0.0f, 0, 0, 0, 0,
         };
         VkDescriptorImageInfo di_ssr_w = {VK_NULL_HANDLE, O.ssr_raw_t.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w_ssr[8] = {
+        VkWriteDescriptorSet w_ssr[9] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_scene_s},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
@@ -1310,9 +1316,10 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_ssr);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr, 0, 8, w_ssr);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr, 0, 9, w_ssr);
         vkCmdPushConstants(cb, O.lay_ssr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ssr, pc_ssr);
         vkCmdDispatch(cb, (ssr_w + 7) / 8, (ssr_h + 7) / 8, 1);
     }
