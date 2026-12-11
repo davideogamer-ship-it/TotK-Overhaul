@@ -1337,9 +1337,9 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
 
     // --- Pass 0: Unified sun-visibility buffer (Tier 2) ---
     // Full-res joint-bilateral cascade upsample + soft contact factor, built
-    // once before every gate consumer. Only when the shadow gate is on and
-    // vis_mode = 1; otherwise di_sun stays the raw half-res target and every
-    // downstream path is byte-identical legacy behaviour.
+    // once before every gate consumer when gating (vis_mode + gate > 0) or
+    // when debug 16 needs it. Consumers select .a vs .b via meta bit4, so
+    // gate-off paths remain byte-identical legacy behaviour.
     int vis_active = 0;
     if (want_vis) {
         VkDescriptorImageInfo di_vis_w = {VK_NULL_HANDLE, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1374,11 +1374,12 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         vkCmdPipelineBarrier2(cb, &dep_vis);
         // Consumers read .b (combined) through the same sampler slot; shaders
         // select the channel via meta bit4 so mode 0 / gate 0 stays legacy.
-        // A debug-16-only build (gate 0) leaves di_sun on the raw target.
-        if (cfg.vis_mode != 0 && cfg.shadow_gate > 0) {
-            di_sun = (VkDescriptorImageInfo){O.samp_linear, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
-            vis_active = 1;
-        }
+        // The binding itself always swaps to the built buffer: debug 16 reads
+        // .r/.g/.b from it via bit5 even at gate 0, while gate consumers stay
+        // on .a semantics via bit4/p5_extra. (Previously di_sun stayed on the
+        // raw target at gate 0, so debug 16 showed the raw lighting RGB.)
+        di_sun = (VkDescriptorImageInfo){O.samp_linear, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        vis_active = (cfg.vis_mode != 0 && cfg.shadow_gate > 0) ? 1 : 0;
     }
 
     // --- Pass 1A: LDS Visibility-Bitmask XeGTAO + SSIL + World-Space GI Query (with real G-Buffer normals) ---
