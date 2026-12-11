@@ -1,6 +1,6 @@
 --- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
 +++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
-@@ -1541,12 +1541,26 @@
+@@ -1541,12 +1541,27 @@
          // than the receiver gives the penumbra width (receiver - blocker) * pcss.x, clamped to pcss.y..pcss.z (UV), and
          // eight compares on a disc of that radius average to the result. With pcss.x at 0 the original single compare
          // runs. The cascades are orthographic, so the depth difference is a distance along the light.
@@ -10,12 +10,14 @@
 -            -0.9420f, -0.3991f, 0.9456f, -0.7689f, -0.0942f, -0.9294f, 0.3450f, 0.2939f,
 -            -0.9159f, 0.4577f, -0.8154f, -0.8791f, -0.3828f, 0.2768f, 0.9748f, 0.7565f,
 -        ];
-+        // TOTK (0019): denser blocker search (16 taps) and disc (12 taps). The
-+        // 8-tap search of 0010 underestimates the blocker depth when the
-+        // search disc straddles a shadow edge (tree canopy, railing), which
-+        // reads as a too-hard penumbra; the extra ring taps converge on the
-+        // mean blocker depth without directional bias. Disc taps rise to
-+        // match: the extra compares land only in the half-res lighting pass.
++        // TOTK (0019): denser blocker search (16 taps). The 8-tap search of
++        // 0010 underestimates the blocker depth when the search disc
++        // straddles a shadow edge (tree canopy, railing), which reads as a
++        // too-hard penumbra; the extra ring taps converge on the mean
++        // blocker depth without directional bias. The disc stays at the
++        // stock 8 compares: search taps are raw texel fetches (cheap),
++        // disc taps are filtered compares (the actual 0019 cost driver --
++        // 12 disc taps measured ~+1 ms at 1440p for no visible gain).
 +        // pcss.x == 0 still takes the plain single compare above.
 +        private static readonly float[] PcssSearch =
 +        [
@@ -28,7 +30,6 @@
 +        [
 +            -0.9420f, -0.3991f, 0.9456f, -0.7689f, -0.0942f, -0.9294f, 0.3450f, 0.2939f,
 +            -0.9159f, 0.4577f, -0.8154f, -0.8791f, -0.3828f, 0.2768f, 0.9748f, 0.7565f,
-+            -0.5513f, 0.8341f, 0.8341f, 0.5513f, -0.0942f, 0.9294f, 0.9159f, -0.4577f,
 +        ];
  
          private static SpvInstruction GeneratePcssSample(CodeGenContext context, SamplerDeclaration declaration, SpvInstruction image,

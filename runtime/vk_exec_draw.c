@@ -2837,7 +2837,7 @@ static void pcss_cascades(const VkExec *ex, float out[8]);
 // What support_fill reads: viewport size, point size, and the soft shadows' per-cascade factors (pcss_cascades).
 static void support_in(const VkExec *ex, float in[SUP_IN]) {
     float k = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
-    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_h;
+    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_w;
     in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
     in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
     pcss_cascades(ex, in + 3);
@@ -2964,7 +2964,11 @@ static void pcss_measure_all(const float *u, float out[8]) {
 // ends, which move whenever the camera or the sun does.
 static void pcss_cascades(const VkExec *ex, float out[8]) {
     for (int i = 0; i < 8; i++) out[i] = 1.0f;
-    if (!(pcss_params()[0] > 0)) return;
+    // No pcss>0 early-out: the per-cascade factors must already be correct in
+    // the support buffer the frame PCSS is toggled on live, or the first
+    // frames back show wrong penumbra widths per cascade. The measure is
+    // cached per camera block, so this costs nothing when PCSS stays off
+    // (the translator branch still takes the plain compare).
     const p_bind_buf *b = &ex->ubo[NVN_STAGE_FS][1];
     if (!b->addr || b->size != 0x940) return;
     const float *u = (const float *)(uintptr_t)b->addr;

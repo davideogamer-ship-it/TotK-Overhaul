@@ -245,11 +245,18 @@ void main() {
             // bit4 additionally means the gates consume .b. Greyscale fallback
             // only when no buffer exists (no sun target captured).
             if ((gi_ubo.meta.w & 32u) != 0u) {
+                // Non-saturating: deficits REPLACE luminance instead of adding
+                // to it (adding clipped to pure red/white in daylight).
+                //   lit (comb~1):          near-white
+                //   cascade shadow:        dark magenta (comb low, sdef high)
+                //   contact-only shadow:   red-brown (cdef high, comb mid)
                 float comb = clamp(v4.b, 0.0, 1.0);
-                float cdef = clamp((1.0 - v4.r) * 2.0, 0.0, 1.0);   // contact deficit
-                float sdef = clamp(1.0 - v4.g, 0.0, 1.0);          // cascade deficit
-                vec3 dbg_c = vec3(comb + cdef * 0.85, comb + sdef * 0.45, comb);
-                imageStore(scene, px, vec4(clamp(dbg_c, 0.0, 1.0) * 0.9, 1.0));
+                float cdef = clamp(1.0 - v4.r, 0.0, 1.0);   // contact deficit 0..1
+                float sdef = clamp(1.0 - v4.g, 0.0, 1.0);   // cascade deficit 0..1
+                vec3 dbg_c = vec3(comb, comb, comb);                    // base: combined luminance
+                dbg_c = mix(dbg_c, vec3(0.85, 0.15, 0.35), sdef * 0.75); // cascade shadow -> magenta
+                dbg_c = mix(dbg_c, vec3(0.9, 0.25, 0.05), cdef * 0.8);   // contact -> red-brown
+                imageStore(scene, px, vec4(dbg_c * 0.92, 1.0));
             } else {
                 float vis = clamp(v4.a, 0.0, 1.0);
                 imageStore(scene, px, vec4(vis, vis, vis, 1.0) * 0.85);

@@ -1,6 +1,7 @@
 // Native F1 ImGui "Overhaul" tab for TotK-Overhaul.
 #include "imgui.h"
 #include "vk_overhaul.h"
+#include "cfg.h"
 
 #include <cstdio>
 
@@ -171,12 +172,40 @@ extern "C" void tab_overhaul(float scale) {
     if (ImGui::SliderInt("VFX light occlusion", &cfg.vfx_occl, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Midpoint depth test stops fire/spell light leaking through walls; 0 = legacy unoccluded scatter.");
 
+    // Close the overhaul-disabled block here: Shadows below are base-game
+    // features (PCSS/contact run without the overhaul), so they must stay
+    // clickable when INSERT has turned the overhaul off. Previously they sat
+    // inside BeginDisabled(!en) and read as broken toggles.
+    ImGui::EndDisabled();
+
     // --- Section 3b: Shadows (base-game PCSS/contact, live; mirrors the Screen tab keys) ---
     section_header("Shadows");
     ImGui::TextDisabled("PCSS and contact shadows are the game's own passes, mirrored here so they can be A/B'd "
                         "live next to the gate below. On/off preserves the slider value; 0%% also disables.");
-    if (effect_row("pcss", "Soft Shadows (PCSS)", &cfg.pcss_on, &cfg.pcss_strength, 0, 200, "%d%%")) changed = true;
-    if (effect_row("contact", "Contact Shadows", &cfg.contact_on, &cfg.contact_strength, 0, 100, "%d%%")) changed = true;
+    // Direct cfg_set writes (not via the cfg struct): the base-game readers
+    // (pcss_params / vk_contact_strength) poll cfg_version live, and writing
+    // here guarantees the toggle lands this frame regardless of apply-mode
+    // staging or struct-copy races. The struct mirrors update via set_cfg.
+    {
+        char buf[16];
+        bool p_on = cfg.pcss_on != 0;
+        ImGui::PushID("pcss");
+        if (ImGui::Checkbox("##on", &p_on)) { cfg.pcss_on = p_on ? 1 : 0; changed = true; }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!p_on);
+        if (ImGui::SliderInt("Soft Shadows (PCSS)", &cfg.pcss_strength, 0, 200, "%d%%")) changed = true;
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        (void)buf;
+        bool c_on = cfg.contact_on != 0;
+        ImGui::PushID("contact");
+        if (ImGui::Checkbox("##on", &c_on)) { cfg.contact_on = c_on ? 1 : 0; changed = true; }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!c_on);
+        if (ImGui::SliderInt("Contact Shadows", &cfg.contact_strength, 0, 100, "%d%%")) changed = true;
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
     {
         bool soft = cfg.contact_soft != 0;
         ImGui::BeginDisabled(cfg.contact_on == 0);
@@ -209,7 +238,6 @@ extern "C" void tab_overhaul(float scale) {
         }
     }
 
-    ImGui::EndDisabled();
 
     // --- Section 4: Diagnostics & Maintenance (Collapsible) ---
     ImGui::Spacing();

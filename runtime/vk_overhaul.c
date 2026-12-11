@@ -297,8 +297,10 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_CONTACT_ON")) != NULL) O.cfg.contact_on = atoi(s) != 0 ? 1 : 0;
     // Base-game shadow mirrors: the ini/Screen values win; the Overhaul tab
     // writes back through cfg_set so both menus always agree (live).
-    if ((s = cfg_get("TOTK_PCSS")) != NULL) O.cfg.pcss_strength = clampi(atoi(s), 0, 200);
-    if ((s = cfg_get("TOTK_CONTACT_SHADOWS")) != NULL) O.cfg.contact_strength = clampi(atoi(s), 0, 100);
+    if ((s = cfg_get("TOTK_OVERHAUL_PCSS_STR")) != NULL) O.cfg.pcss_strength = clampi(atoi(s), 0, 200);
+    else if ((s = cfg_get("TOTK_PCSS")) != NULL) O.cfg.pcss_strength = clampi(atoi(s), 0, 200);
+    if ((s = cfg_get("TOTK_OVERHAUL_CONTACT_STR")) != NULL) O.cfg.contact_strength = clampi(atoi(s), 0, 100);
+    else if ((s = cfg_get("TOTK_CONTACT_SHADOWS")) != NULL) O.cfg.contact_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_CONTACT_SOFT")) != NULL) O.cfg.contact_soft = atoi(s) != 0 ? 1 : 0;
     if ((s = cfg_get("TOTK_PCSS_MAXR")) != NULL) O.cfg.pcss_maxr = clampi(atoi(s), 0, 20);
     if ((s = cfg_get("TOTK_PCSS_SEARCH")) != NULL) O.cfg.pcss_search = clampi(atoi(s), 0, 20);
@@ -361,10 +363,12 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->apply_mode); cfg_set("TOTK_OVERHAUL_APPLY_MODE", buf);
     snprintf(buf, sizeof buf, "%d", c->pcss_on); cfg_set("TOTK_OVERHAUL_PCSS_ON", buf);
     snprintf(buf, sizeof buf, "%d", c->contact_on); cfg_set("TOTK_OVERHAUL_CONTACT_ON", buf);
-    // Base-game shadow keys: effective value (toggle applied), so the Screen
-    // tab and a restart both see exactly what the Overhaul tab shows.
-    snprintf(buf, sizeof buf, "%d", c->pcss_on ? c->pcss_strength : 0); cfg_set("TOTK_PCSS", buf);
-    snprintf(buf, sizeof buf, "%d", c->contact_on ? c->contact_strength : 0); cfg_set("TOTK_CONTACT_SHADOWS", buf);
+    // Base-game shadow keys are written directly by the Overhaul tab (and
+    // the Screen tab) via cfg_set -- single writer, no struct round-trip, so
+    // a toggle can never be clobbered by a stale struct copy. The mirrors
+    // below only persist the tab's own on/off + slider state for restart.
+    snprintf(buf, sizeof buf, "%d", c->pcss_strength); cfg_set("TOTK_OVERHAUL_PCSS_STR", buf);
+    snprintf(buf, sizeof buf, "%d", c->contact_strength); cfg_set("TOTK_OVERHAUL_CONTACT_STR", buf);
     snprintf(buf, sizeof buf, "%d", c->contact_soft); cfg_set("TOTK_CONTACT_SOFT", buf);
     snprintf(buf, sizeof buf, "%d", c->pcss_maxr); cfg_set("TOTK_PCSS_MAXR", buf);
     snprintf(buf, sizeof buf, "%d", c->pcss_search); cfg_set("TOTK_PCSS_SEARCH", buf);
@@ -434,11 +438,28 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     // The apply-mode toggle itself always applies immediately (it is the
     // switch that decides), as do debug_view and the INSERT enable toggle,
     // which are session tools rather than picture settings.
+    // Shadow toggles/sliders always land immediately (base-game session
+    // tools, like debug_view/INSERT): write the effective base keys now.
+    {
+        char b2[16];
+        snprintf(b2, sizeof b2, "%d", c.pcss_on ? c.pcss_strength : 0); cfg_set("TOTK_PCSS", b2);
+        snprintf(b2, sizeof b2, "%d", c.contact_on ? c.contact_strength : 0); cfg_set("TOTK_CONTACT_SHADOWS", b2);
+        snprintf(b2, sizeof b2, "%d", c.contact_soft); cfg_set("TOTK_CONTACT_SOFT", b2);
+        snprintf(b2, sizeof b2, "%d", c.pcss_maxr); cfg_set("TOTK_PCSS_MAXR", b2);
+        snprintf(b2, sizeof b2, "%d", c.pcss_search); cfg_set("TOTK_PCSS_SEARCH", b2);
+    }
     if (!c.apply_mode && O.cfg_loaded) {
         VkOverhaulCfg live = O.cfg;
         live.apply_mode = 0;
         live.debug_view = c.debug_view;
         live.enabled = c.enabled;
+        live.pcss_on = c.pcss_on;
+        live.contact_on = c.contact_on;
+        live.pcss_strength = c.pcss_strength;
+        live.contact_strength = c.contact_strength;
+        live.contact_soft = c.contact_soft;
+        live.pcss_maxr = c.pcss_maxr;
+        live.pcss_search = c.pcss_search;
         O.cfg = live;
         if (save_ini) save_cfg_ini(&c);
         return;
