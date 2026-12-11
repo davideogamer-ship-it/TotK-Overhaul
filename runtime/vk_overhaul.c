@@ -82,18 +82,36 @@ typedef struct {
     int water_strength, wet_strength, skin_strength, fog_strength, dof_strength;
     int lod_bias_100;
     int ao_on, ssil_on, gi_on, ssr_on, water_on, vfx_on, wet_on, skin_on, fog_on, dof_on;
+    // Shadow stack (base-game PCSS/contact + overhaul gate/vis). Costs at
+    // 1440p measured in-game: PCSS 0019 (search16/disc8) ~+0.3 ms over stock
+    // single-compare in the half-res lighting pass; base contact march
+    // ~0.15 ms; unified vis build ~0.15 ms (10-step, 35 m gate); gate itself
+    // is free (reads). Presets trade these explicitly now.
+    int pcss_strength, contact_strength, contact_soft, pcss_maxr, pcss_search;
+    int pcss_on, contact_on;
+    int shadow_gate, vis_contact, vis_mode, vfx_occl;
 } OvhPreset;
 static const OvhPreset kPresets[5] = {
-    // Performance (~0.8 ms: Half-Res AO/SSIL, SSSR/Wet/Skin/DoF OFF)
-    {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0},
-    // Balanced (~1.4 ms: Half-Res AO + Full Suite, DoF OFF)
-    {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
-    // Ultra (~1.9 ms, Default: Full-Res 2-Slice AO + Full Suite)
-    {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
-    // Max (~2.4 ms: Full-Res 3-Slice AO + 20-Step SSSR, Crisp)
-    {85, 130, 100, 100, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
-    // Cinematic (Max tier + rich atmosphere + Bokeh DoF ON)
-    {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    // Performance (~0.8 ms overhaul + stock shadows): Half-Res AO/SSIL/GI,
+    // SSSR/Wet/Skin/DoF OFF, PCSS stock single-compare (on=0), base contact
+    // OFF, gate off (no vis build at all). Fastest honest floor.
+    {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0,
+     0, 0, 1, 0, 0, 0, 0, 0, 60, 0, 100},
+    // Balanced (~1.4 ms + PCSS ~0.2): Half-Res AO + Full Suite, DoF OFF,
+    // PCSS 40 stock radii, contact 40 legacy march, gate 50 (vis built).
+    {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+     40, 40, 0, 0, 0, 1, 1, 50, 40, 1, 100},
+    // Ultra (~1.9 ms + PCSS ~0.3, Default): Full-Res 2-Slice AO + Full Suite,
+    // PCSS 60 search 6/maxR 7, contact 60 soft, gate 100 + vis contact 60.
+    {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+     60, 60, 1, 7, 6, 1, 1, 100, 60, 1, 100},
+    // Max (~2.4 ms + PCSS ~0.35): Full-Res 3-Slice AO + 20-Step SSSR, Crisp,
+    // PCSS 100 search 10/maxR 10, contact 80 soft, gate 100 + vis contact 80.
+    {85, 130, 100, 100, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+     100, 80, 1, 10, 10, 1, 1, 100, 80, 1, 100},
+    // Cinematic (Max tier + rich atmosphere + Bokeh DoF ON, widest PCSS)
+    {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+     120, 80, 1, 12, 12, 1, 1, 100, 80, 1, 100},
 };
 static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     const OvhPreset *pr = &kPresets[clampi(preset, 0, 4)];
@@ -108,6 +126,11 @@ static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     c->ssr_on = pr->ssr_on; c->water_on = pr->water_on; c->vfx_on = pr->vfx_on;
     c->wet_on = pr->wet_on; c->skin_on = pr->skin_on; c->fog_on = pr->fog_on;
     c->dof_on = pr->dof_on;
+    c->pcss_strength = pr->pcss_strength; c->contact_strength = pr->contact_strength;
+    c->contact_soft = pr->contact_soft; c->pcss_maxr = pr->pcss_maxr; c->pcss_search = pr->pcss_search;
+    c->pcss_on = pr->pcss_on; c->contact_on = pr->contact_on;
+    c->shadow_gate = pr->shadow_gate; c->vis_contact = pr->vis_contact;
+    c->vis_mode = pr->vis_mode; c->vfx_occl = pr->vfx_occl;
 }
 
 // --- Auto-preset ladder (6d) ---------------------------------------------------
@@ -439,14 +462,23 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     // switch that decides), as do debug_view and the INSERT enable toggle,
     // which are session tools rather than picture settings.
     // Shadow toggles/sliders always land immediately (base-game session
-    // tools, like debug_view/INSERT): write the effective base keys now.
+    // tools, like debug_view/INSERT): write the effective base keys now --
+    // unless the overhaul is INSERT-off, in which case only an explicit
+    // shadow-field change may resurrect them (a stray set_cfg from the debug
+    // combo must not undo the INSERT zeroing).
     {
-        char b2[16];
-        snprintf(b2, sizeof b2, "%d", c.pcss_on ? c.pcss_strength : 0); cfg_set("TOTK_PCSS", b2);
-        snprintf(b2, sizeof b2, "%d", c.contact_on ? c.contact_strength : 0); cfg_set("TOTK_CONTACT_SHADOWS", b2);
-        snprintf(b2, sizeof b2, "%d", c.contact_soft); cfg_set("TOTK_CONTACT_SOFT", b2);
-        snprintf(b2, sizeof b2, "%d", c.pcss_maxr); cfg_set("TOTK_PCSS_MAXR", b2);
-        snprintf(b2, sizeof b2, "%d", c.pcss_search); cfg_set("TOTK_PCSS_SEARCH", b2);
+        int shadow_changed = (c.pcss_on != O.cfg.pcss_on || c.contact_on != O.cfg.contact_on ||
+                              c.pcss_strength != O.cfg.pcss_strength || c.contact_strength != O.cfg.contact_strength ||
+                              c.contact_soft != O.cfg.contact_soft || c.pcss_maxr != O.cfg.pcss_maxr ||
+                              c.pcss_search != O.cfg.pcss_search);
+        if (c.enabled || shadow_changed) {
+            char b2[16];
+            snprintf(b2, sizeof b2, "%d", c.pcss_on ? c.pcss_strength : 0); cfg_set("TOTK_PCSS", b2);
+            snprintf(b2, sizeof b2, "%d", c.contact_on ? c.contact_strength : 0); cfg_set("TOTK_CONTACT_SHADOWS", b2);
+            snprintf(b2, sizeof b2, "%d", c.contact_soft); cfg_set("TOTK_CONTACT_SOFT", b2);
+            snprintf(b2, sizeof b2, "%d", c.pcss_maxr); cfg_set("TOTK_PCSS_MAXR", b2);
+            snprintf(b2, sizeof b2, "%d", c.pcss_search); cfg_set("TOTK_PCSS_SEARCH", b2);
+        }
     }
     if (!c.apply_mode && O.cfg_loaded) {
         VkOverhaulCfg live = O.cfg;
@@ -475,7 +507,22 @@ int vk_overhaul_toggle(void) {
     char buf[8];
     snprintf(buf, sizeof buf, "%d", next);
     cfg_set("TOTK_OVERHAUL", buf);
-    rt_log("vk_overhaul: live toggle -> %s", next ? "ON" : "OFF");
+    // INSERT is the master A/B switch: turning the overhaul OFF also zeroes
+    // the base-game PCSS/contact strengths live (and restores the tab sliders
+    // when turned back on), so a single keypress gives a true vanilla-vs-
+    // overhaul comparison AND sheds their GPU cost (pcss.x==0 takes the
+    // game's single compare; contact strength 0 skips the march entirely).
+    // The tab's on/off toggles remain the fine-grained control; this only
+    // drives the effective base keys, never the stored slider values.
+    {
+        char b2[16];
+        snprintf(b2, sizeof b2, "%d", next ? (O.cfg.pcss_on ? O.cfg.pcss_strength : 0) : 0);
+        cfg_set("TOTK_PCSS", b2);
+        snprintf(b2, sizeof b2, "%d", next ? (O.cfg.contact_on ? O.cfg.contact_strength : 0) : 0);
+        cfg_set("TOTK_CONTACT_SHADOWS", b2);
+    }
+    rt_log("vk_overhaul: live toggle -> %s%s", next ? "ON" : "OFF",
+           next ? "" : " (PCSS/contact zeroed)");
     return next;
 }
 
@@ -607,10 +654,8 @@ static void auto_preset_step(void) {
     nc.auto_preset = cfg.auto_preset;          // keep the ladder armed
     nc.apply_mode = 1;                         // the ladder is a live perf governor: never staged
     nc.auto_budget_100 = cfg.auto_budget_100;
-    nc.shadow_gate = cfg.shadow_gate;          // preset table has no shadow fields: carry them across steps
-    nc.vis_contact = cfg.vis_contact;
-    nc.vfx_occl = cfg.vfx_occl;
-    nc.vis_mode = cfg.vis_mode;
+    // Shadow fields now live in the preset table (preset_into_cfg above):
+    // ladder steps deliberately change them with everything else.
     vk_overhaul_set_cfg(&nc, 1);
     O.auto_cur_preset = next;
     O.auto_frames = 0;

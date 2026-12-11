@@ -14,11 +14,11 @@ static const char *kPresetNames[] = {
 };
 
 static const char *kPresetDescs[] = {
-    "~0.8 ms | Half-Res AO/SSIL/GI + Water SSR + VolFog | SSSR, Wet, Skin & DoF bypassed (0.00 ms)",
-    "~1.4 ms | Half-Res AO + Full Effect Suite (SSIL, GI, SSSR, Water, Wet, Skin, VolFog) | DoF OFF",
-    "~1.9 ms | Full-Res 2-Slice IGN AO + Full Effect Suite (Recommended Default for 1440p) | DoF OFF",
-    "~2.4 ms | Full-Res 3-Slice AO + 20-Step SSSR + Max Detail & Crisp Mip Bias (-0.70) | DoF OFF",
-    "~2.7 ms | Max Tier + Rich Volumetric Atmosphere + Cinematic Bokeh DoF ON (Link Auto-Focus)",
+    "~0.8 ms overhaul | Half-Res AO/SSIL/GI + Water + VolFog | SSSR/Wet/Skin/DoF OFF | PCSS+contact OFF (stock shadows)",
+    "~1.4 ms + PCSS | Half-Res AO + Full Suite | DoF OFF | PCSS 40 stock radii, contact 40 legacy, gate 50",
+    "~1.9 ms + PCSS (Default) | Full-Res 2-Slice AO + Full Suite | DoF OFF | PCSS 60 s6/r7, contact 60 soft, gate 100",
+    "~2.4 ms + PCSS | Full-Res 3-Slice AO + 20-Step SSSR | DoF OFF | PCSS 100 s10/r10, contact 80 soft, gate 100",
+    "~2.7 ms + PCSS | Max + Bokeh DoF ON | PCSS 120 s12/r12, contact 80 soft, gate 100 (widest penumbrae)",
 };
 
 static const char *kDebugNames[] = {
