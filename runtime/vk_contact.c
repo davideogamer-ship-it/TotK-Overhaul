@@ -39,6 +39,7 @@
 
 static struct {
     int read, tried, ok, strength, debug, logged, soft;
+    unsigned ver;               // cfg_version the cached settings were parsed at (live re-read)
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -51,25 +52,40 @@ static struct {
     uint64_t c4;
 } C;
 
+// Live settings: strength, soft mode and debug are re-read whenever
+// cfg_version moves (the Overhaul tab / Screen sliders call cfg_set), so the
+// march follows the menu without a restart. The pipeline itself is built
+// once, lazily, on the first frame the march is wanted with strength > 0;
+// the scene target always carries STORAGE_BIT (vk_texture.c also gates on
+// vk_overhaul_want_hook()), so toggling 0 -> N mid-session needs no new
+// textures. CONTACT_SOFT (default 1): soft-occupancy march with G-buffer
+// normals and class masking; 0 = the legacy binary first-hit march, kept
+// byte-identical for A/B and rollback.
+static void contact_refresh(void) {
+    unsigned v = cfg_version();
+    if (C.read && v == C.ver) return;
+    int s = cfg_int("TOTK_CONTACT_SHADOWS");
+    C.strength = s < 0 ? 0 : s > 100 ? 100 : s;
+    C.soft = cfg_int("TOTK_CONTACT_SOFT") != 0;
+    const char *e = cfg_get("TOTK_CONTACT_DEBUG");
+    C.debug = e ? atoi(e) : 0;
+    C.ver = v;
+    C.read = 1;
+}
+
 int vk_contact_strength(void) {
-    if (!C.read) {   // once: the scan asks at every draw
-        int s = cfg_int("TOTK_CONTACT_SHADOWS");
-        C.strength = s < 0 ? 0 : s > 100 ? 100 : s;
-        // CONTACT_SOFT (default 1): soft-occupancy march with G-buffer normals
-        // and class masking. 0 = the legacy binary first-hit march, which is
-        // kept byte-identical (same taps, same result) for A/B and rollback.
-        C.soft = cfg_int("TOTK_CONTACT_SOFT") != 0;
-        C.read = 1;
-    }
+    contact_refresh();
     return C.strength;
+}
+
+int vk_contact_soft(void) {
+    contact_refresh();
+    return C.soft;
 }
 
 static int init(VkCtx *c) {
     C.tried = 1;
-    vk_contact_strength();
-    if (!C.strength) return 0;
-    const char *e = cfg_get("TOTK_CONTACT_DEBUG");   // 1: the contact shadow factor in grey, 2: the sun visibility
-    C.debug = e ? atoi(e) : 0;
+    contact_refresh();
     C.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
     VkDescriptorSetLayoutBinding b[5] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
@@ -84,7 +100,7 @@ static int init(VkCtx *c) {
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 3, .pBindings = b};
+                                           .bindingCount = 5, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &C.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -112,7 +128,7 @@ static int init(VkCtx *c) {
         rt_log("vk: contact shadows off: their pipeline could not be created");
         return 0;
     }
-    rt_log("vk: contact shadows on, strength %d%%%s%s", C.strength, C.soft ? " (soft occupancy + G-buffer normals)" : " (legacy binary march)",
+    rt_log("vk: contact shadows on, strength %d%%%s%s (live)", C.strength, C.soft ? " (soft occupancy + G-buffer normals)" : " (legacy binary march)",
            C.debug == 2 ? " (debug view: sun visibility)" : C.debug ? " (debug view)" : "");
     return C.ok = 1;
 }
@@ -245,6 +261,7 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     pcv[12] = (float)C.debug;
     pcv[13] = sun ? 1.0f : 0.0f;
     pcv[14] = C.soft ? 1.0f : 0.0f;
+    pcv[3] = (float)C.strength * 0.01f;   // live strength (menu may have moved it since the plan)
     if (!C.logged) {
         C.logged = 1;
         rt_log("vk: contact shadows on a %ux%u scene, sun toward %.3f %.3f %.3f (view space), far %g; %s", j->scene.width,

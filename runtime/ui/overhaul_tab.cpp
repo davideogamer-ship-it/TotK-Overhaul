@@ -98,6 +98,17 @@ extern "C" void tab_overhaul(float scale) {
         changed = true;
     }
 
+    {
+        bool imm = cfg.apply_mode != 0;
+        if (ImGui::Checkbox("Apply preset/slider changes immediately (off = on next restart)", &imm)) {
+            cfg.apply_mode = imm ? 1 : 0;
+            changed = true;
+        }
+        ImGui::TextDisabled("Immediate is the default and the fast path: changes land this frame. "
+                            "On-restart stages preset/slider edits in totk.ini and applies them at the next start "
+                            "(debug view and INSERT still act live).");
+    }
+
     ImGui::BeginDisabled(!en);
 
     ImGui::Spacing();
@@ -157,6 +168,28 @@ extern "C" void tab_overhaul(float scale) {
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
     if (effect_row("lexp", "Local Exposure (post-DLAA)", &cfg.lexp_on, &cfg.lexp_strength, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Bilateral local EV vs fixed mid-grey, +-1 EV clamp; off by default (OoT ships its version disabled).");
+    if (ImGui::SliderInt("VFX light occlusion", &cfg.vfx_occl, 0, 100, "%d%%")) changed = true;
+    ImGui::TextDisabled("Midpoint depth test stops fire/spell light leaking through walls; 0 = legacy unoccluded scatter.");
+
+    // --- Section 3b: Shadows (base-game PCSS/contact, live; mirrors the Screen tab keys) ---
+    section_header("Shadows");
+    ImGui::TextDisabled("PCSS and contact shadows are the game's own passes, mirrored here so they can be A/B'd "
+                        "live next to the gate below. On/off preserves the slider value; 0%% also disables.");
+    if (effect_row("pcss", "Soft Shadows (PCSS)", &cfg.pcss_on, &cfg.pcss_strength, 0, 200, "%d%%")) changed = true;
+    if (effect_row("contact", "Contact Shadows", &cfg.contact_on, &cfg.contact_strength, 0, 100, "%d%%")) changed = true;
+    {
+        bool soft = cfg.contact_soft != 0;
+        ImGui::BeginDisabled(cfg.contact_on == 0);
+        if (ImGui::Checkbox("Contact: soft occupancy + G-buffer normals (off = legacy binary march)", &soft)) {
+            cfg.contact_soft = soft ? 1 : 0;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::BeginDisabled(cfg.pcss_on == 0);
+    if (ImGui::SliderInt("PCSS widest radius (0 = stock 5 tex)", &cfg.pcss_maxr, 0, 20, "%d tex")) changed = true;
+    if (ImGui::SliderInt("PCSS blocker search (0 = stock 4 tex)", &cfg.pcss_search, 0, 20, "%d tex")) changed = true;
+    ImGui::EndDisabled();
     if (ImGui::SliderInt("Shadow integration (sun gate)", &cfg.shadow_gate, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Scales overhaul SSIL/SSR/transmission/skin by the game sun visibility; 0 = off.");
     {
@@ -168,8 +201,6 @@ extern "C" void tab_overhaul(float scale) {
     }
     if (ImGui::SliderInt("Visibility contact factor", &cfg.vis_contact, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Soft screen-space contact term folded into the unified gate; 0 = cascade visibility only.");
-    if (ImGui::SliderInt("VFX light occlusion", &cfg.vfx_occl, 0, 100, "%d%%")) changed = true;
-    ImGui::TextDisabled("Midpoint depth test stops fire/spell light leaking through walls; 0 = legacy unoccluded scatter.");
     {
         float lod_f = (float)cfg.lod_bias_100 * 0.01f;
         if (ImGui::SliderFloat("Texture Mip LOD Bias (next start)", &lod_f, -1.00f, 0.00f, "%.2f")) {

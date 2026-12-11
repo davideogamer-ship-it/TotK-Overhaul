@@ -245,6 +245,14 @@ static struct {
         .vis_contact = 60,
         .vfx_occl = 100,
         .vis_mode = 1,
+        .apply_mode = 1,
+        .pcss_on = 1,
+        .contact_on = 1,
+        .pcss_strength = 60,
+        .contact_strength = 60,
+        .contact_soft = 1,
+        .pcss_maxr = 0,
+        .pcss_search = 0,
     },
 };
 
@@ -284,6 +292,16 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_VIS_CONTACT")) != NULL) O.cfg.vis_contact = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_VFX_OCCL")) != NULL) O.cfg.vfx_occl = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_VIS_MODE")) != NULL) O.cfg.vis_mode = atoi(s) != 0 ? 1 : 0;
+    if ((s = cfg_get("TOTK_OVERHAUL_APPLY_MODE")) != NULL) O.cfg.apply_mode = atoi(s) != 0 ? 1 : 0;
+    if ((s = cfg_get("TOTK_OVERHAUL_PCSS_ON")) != NULL) O.cfg.pcss_on = atoi(s) != 0 ? 1 : 0;
+    if ((s = cfg_get("TOTK_OVERHAUL_CONTACT_ON")) != NULL) O.cfg.contact_on = atoi(s) != 0 ? 1 : 0;
+    // Base-game shadow mirrors: the ini/Screen values win; the Overhaul tab
+    // writes back through cfg_set so both menus always agree (live).
+    if ((s = cfg_get("TOTK_PCSS")) != NULL) O.cfg.pcss_strength = clampi(atoi(s), 0, 200);
+    if ((s = cfg_get("TOTK_CONTACT_SHADOWS")) != NULL) O.cfg.contact_strength = clampi(atoi(s), 0, 100);
+    if ((s = cfg_get("TOTK_CONTACT_SOFT")) != NULL) O.cfg.contact_soft = atoi(s) != 0 ? 1 : 0;
+    if ((s = cfg_get("TOTK_PCSS_MAXR")) != NULL) O.cfg.pcss_maxr = clampi(atoi(s), 0, 20);
+    if ((s = cfg_get("TOTK_PCSS_SEARCH")) != NULL) O.cfg.pcss_search = clampi(atoi(s), 0, 20);
     if ((s = cfg_get("TOTK_OVERHAUL_FLAGS")) != NULL) {
         unsigned f = (unsigned)atoi(s);
         O.cfg.ao_on    = (f & (1u << 0)) ? 1 : 0;
@@ -340,6 +358,16 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->vis_contact); cfg_set("TOTK_OVERHAUL_VIS_CONTACT", buf);
     snprintf(buf, sizeof buf, "%d", c->vfx_occl); cfg_set("TOTK_OVERHAUL_VFX_OCCL", buf);
     snprintf(buf, sizeof buf, "%d", c->vis_mode); cfg_set("TOTK_OVERHAUL_VIS_MODE", buf);
+    snprintf(buf, sizeof buf, "%d", c->apply_mode); cfg_set("TOTK_OVERHAUL_APPLY_MODE", buf);
+    snprintf(buf, sizeof buf, "%d", c->pcss_on); cfg_set("TOTK_OVERHAUL_PCSS_ON", buf);
+    snprintf(buf, sizeof buf, "%d", c->contact_on); cfg_set("TOTK_OVERHAUL_CONTACT_ON", buf);
+    // Base-game shadow keys: effective value (toggle applied), so the Screen
+    // tab and a restart both see exactly what the Overhaul tab shows.
+    snprintf(buf, sizeof buf, "%d", c->pcss_on ? c->pcss_strength : 0); cfg_set("TOTK_PCSS", buf);
+    snprintf(buf, sizeof buf, "%d", c->contact_on ? c->contact_strength : 0); cfg_set("TOTK_CONTACT_SHADOWS", buf);
+    snprintf(buf, sizeof buf, "%d", c->contact_soft); cfg_set("TOTK_CONTACT_SOFT", buf);
+    snprintf(buf, sizeof buf, "%d", c->pcss_maxr); cfg_set("TOTK_PCSS_MAXR", buf);
+    snprintf(buf, sizeof buf, "%d", c->pcss_search); cfg_set("TOTK_PCSS_SEARCH", buf);
 }
 
 int vk_overhaul_want_hook(void) {
@@ -392,6 +420,29 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.vis_contact = clampi(c.vis_contact, 0, 100);
     c.vfx_occl = clampi(c.vfx_occl, 0, 100);
     c.vis_mode = c.vis_mode ? 1 : 0;
+    c.apply_mode = c.apply_mode ? 1 : 0;
+    c.pcss_on = c.pcss_on ? 1 : 0;
+    c.contact_on = c.contact_on ? 1 : 0;
+    c.pcss_strength = clampi(c.pcss_strength, 0, 200);
+    c.contact_strength = clampi(c.contact_strength, 0, 100);
+    c.contact_soft = c.contact_soft ? 1 : 0;
+    c.pcss_maxr = clampi(c.pcss_maxr, 0, 20);
+    c.pcss_search = clampi(c.pcss_search, 0, 20);
+    // Apply mode: 1 = immediate (default). 0 = stage: persist to the ini but
+    // keep the running O.cfg untouched, so preset/slider changes only take
+    // effect at the next start (the get_cfg path below always reads O.cfg).
+    // The apply-mode toggle itself always applies immediately (it is the
+    // switch that decides), as do debug_view and the INSERT enable toggle,
+    // which are session tools rather than picture settings.
+    if (!c.apply_mode && O.cfg_loaded) {
+        VkOverhaulCfg live = O.cfg;
+        live.apply_mode = 0;
+        live.debug_view = c.debug_view;
+        live.enabled = c.enabled;
+        O.cfg = live;
+        if (save_ini) save_cfg_ini(&c);
+        return;
+    }
     O.cfg = c;
     if (save_ini) save_cfg_ini(&c);
 }
@@ -407,6 +458,11 @@ int vk_overhaul_toggle(void) {
     return next;
 }
 
+int vk_overhaul_apply_mode(void) {
+    load_cfg_once();
+    return O.cfg.apply_mode ? 1 : 0;
+}
+
 void vk_overhaul_apply_preset(int preset, int save_ini) {
     VkOverhaulCfg c;
     vk_overhaul_get_cfg(&c);
@@ -416,7 +472,8 @@ void vk_overhaul_apply_preset(int preset, int save_ini) {
 }
 
 void vk_overhaul_reset_defaults(int save_ini) {
-    VkOverhaulCfg c = {0};
+    VkOverhaulCfg c;
+    vk_overhaul_get_cfg(&c);   // keep session fields (apply mode, shadow mirrors) across the reset
     c.enabled = 1;
     c.debug_view = 0;
     preset_into_cfg(&c, 2);   // Ultra (default preset)
@@ -527,6 +584,7 @@ static void auto_preset_step(void) {
     vk_overhaul_get_cfg(&nc);
     preset_into_cfg(&nc, next);
     nc.auto_preset = cfg.auto_preset;          // keep the ladder armed
+    nc.apply_mode = 1;                         // the ladder is a live perf governor: never staged
     nc.auto_budget_100 = cfg.auto_budget_100;
     nc.shadow_gate = cfg.shadow_gate;          // preset table has no shadow fields: carry them across steps
     nc.vis_contact = cfg.vis_contact;

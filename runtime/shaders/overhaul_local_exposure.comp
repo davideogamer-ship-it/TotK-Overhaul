@@ -66,7 +66,21 @@ void main() {
         }
     float local_log = (wsum > 0.0) ? (lsum / wsum) : log_c;
 
-    float ev = clamp((pc.dims.w - local_log) * pc.cfg.y, -pc.cfg.x, pc.cfg.x);
+    // Pop damping: the bilateral average above still jitters per pixel on
+    // high-frequency content (leaf dapple, grass): neighbouring pixels land
+    // on different sides of the weight falloff and their EV corrections
+    // differ by tenths of a stop, which reads as sparkling/pop on foliage.
+    // Pull the adaptation level toward the centre pixel's own luminance so
+    // flat areas keep a smooth correction while real regional contrast
+    // (dark cave mouth vs sunlit field) still adapts. Weight grows with
+    // strength so low strengths stay near-exact.
+    float damp = mix(0.35, 0.65, clamp(pc.dims.z, 0.0, 1.0));
+    local_log = mix(log_c, local_log, 1.0 - damp * 0.5);
+
+    float ev_raw = (pc.dims.w - local_log) * pc.cfg.y;
+    // Soft knee instead of a hard clamp: pixels straddling +-max_ev no longer
+    // flip between clamped/unclamped frame-to-frame (another pop source).
+    float ev = pc.cfg.x * tanh(ev_raw / max(pc.cfg.x, 1e-4));
     // Fade the correction out in deep shadow and in the highlights: local
     // exposure must not crush blacks or blow out skies (contrast roles).
     float fade_lo = smoothstep(-8.0, -3.0, log_c);

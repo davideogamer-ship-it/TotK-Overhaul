@@ -40,7 +40,7 @@
 #define SUPPORT_BYTES 1488u   // Ryujinx SupportBuffer (std140): alpha_test, is_bgra[8], viewport_inverse, viewport_size, ...;
                               // 1408 pcss, 1424 shadow_spread, 1440 pcss_depth and 1456 pcss_scale (translator patches 0010,
                               // 0011, 0017), 1472 HDR (support_fill)
-#define SUP_IN 11             // support_in: viewport size, point size, then pcss_depth and pcss_scale per cascade
+#define SUP_IN 15             // support_in: viewport size, point size, pcss_depth/scale per cascade, then the pcss params (live menu)
 #define NVN_STAGE_VS 0
 #define NVN_STAGE_FS 1
 #define NVN_STAGE_CS 5
@@ -2837,10 +2837,14 @@ static void pcss_cascades(const VkExec *ex, float out[8]);
 // What support_fill reads: viewport size, point size, and the soft shadows' per-cascade factors (pcss_cascades).
 static void support_in(const VkExec *ex, float in[SUP_IN]) {
     float k = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
-    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_w;
+    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_h;
     in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
     in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
     pcss_cascades(ex, in + 3);
+    // The pcss params ride along so a menu change (cfg_version) differs in
+    // `in` and the support buffer refills through the existing MX_NE path.
+    const float *pp = pcss_params();
+    in[11] = pp[0]; in[12] = pp[1]; in[13] = pp[2]; in[14] = pp[3];
 }
 
 // TOTK_PCSS (percent, 0 = off): the pcss field of the support buffer, which translator patch 0010 reads in every
@@ -2851,7 +2855,15 @@ static void support_in(const VkExec *ex, float in[SUP_IN]) {
 // TOTK_PCSS_K overrides the depth-to-penumbra factor at 100 percent, for tuning.
 static const float *pcss_params(void) {
     static float p[4] = {-1, 0, 0, 0};
-    if (p[0] < 0) {
+    static unsigned ver;
+    // Live: the support buffer is refilled whenever its inputs change
+    // (support_in / MX_NE below), and pcss_params feeds it, so re-reading on
+    // cfg_version makes PCSS strength/radii follow the menu with no restart.
+    // The translator branch itself (pcss.x > 0) is per-draw, so 0 <-> N
+    // toggles live too; no pipeline rebuild is needed.
+    if (p[0] < 0 || cfg_version() != ver) {
+        ver = cfg_version();
+        p[0] = -1;   // sentinel kept for the first-parse log path below
         int pct = cfg_int("TOTK_PCSS");
         pct = pct < 0 ? 0 : pct > 200 ? 200 : pct;
         const char *k = cfg_get("TOTK_PCSS_K");
@@ -2872,7 +2884,12 @@ static const float *pcss_params(void) {
         if (mxr > 0) { if (mxr > 20) mxr = 20; p[2] = mxr / 960.0f; if (p[2] < p[1]) p[2] = p[1]; }
         float srch = (float)cfg_int("TOTK_PCSS_SEARCH");
         if (srch > 0) { if (srch > 20) srch = 20; p[3] = srch / 960.0f; }
-        if (pct) rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g, maxR %.1f tex, search %.1f tex)", pct, p[0], p[2] * 960.0f, p[3] * 960.0f);
+        {
+            static float last[3] = {-1, -1, -1};
+            if (pct && ((float)pct != last[0] || p[0] != last[1] || p[2] != last[2]))
+                rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g, maxR %.1f tex, search %.1f tex)", pct, p[0], p[2] * 960.0f, p[3] * 960.0f);
+            last[0] = (float)pct; last[1] = p[0]; last[2] = p[2];
+        }
     }
     return p;
 }

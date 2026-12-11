@@ -48,6 +48,14 @@ typedef struct {
     int vis_contact;      // 0..100 (%): soft contact factor folded into the unified visibility buffer (0 = cascade vis only)
     int vfx_occl;         // 0..100 (%): midpoint occlusion strength for VFX point-light scatter (0 = legacy unoccluded)
     int vis_mode;         // 0 = gates read the raw half-res sun target (legacy), 1 = gates read the unified full-res visibility buffer
+    int apply_mode;       // 0 = preset/slider changes stage until restart, 1 = apply immediately (default)
+    int pcss_on;          // shadow section master toggle for PCSS (slider value preserved while off)
+    int contact_on;       // shadow section master toggle for base contact shadows (slider preserved while off)
+    int pcss_strength;    // 0..200 (%): base-game PCSS penumbra (TOTK_PCSS mirror, live)
+    int contact_strength; // 0..100 (%): base-game contact shadow strength (TOTK_CONTACT_SHADOWS mirror, live)
+    int contact_soft;     // 0 = legacy binary march, 1 = soft occupancy + G-buffer normals (TOTK_CONTACT_SOFT mirror, live)
+    int pcss_maxr;        // 0..20 texels: widest PCSS disc radius (TOTK_PCSS_MAXR mirror, live; 0 = stock)
+    int pcss_search;      // 0..20 texels: PCSS blocker search radius (TOTK_PCSS_SEARCH mirror, live; 0 = stock)
 } VkOverhaulCfg;
 
 typedef struct {
@@ -80,6 +88,7 @@ void vk_overhaul_get_cfg(VkOverhaulCfg *out);
 void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini);
 int  vk_overhaul_toggle(void);   // returns new enabled state (0 or 1)
 void vk_overhaul_apply_preset(int preset, int save_ini);
+int  vk_overhaul_apply_mode(void);   // 1 = immediate (default), 0 = stage until restart (see vk_overhaul.c)
 void vk_overhaul_reset_defaults(int save_ini);
 void vk_overhaul_clear_gi_cache(void);
 void vk_overhaul_run_test(void);   // F1 Overhaul tab: arm a one-frame dump of the passes (test button)

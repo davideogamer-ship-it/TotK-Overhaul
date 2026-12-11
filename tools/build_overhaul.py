@@ -207,6 +207,17 @@ def main() -> int:
         exe = BUILD_DIR / "totk-overhaul.exe"
         size_mb = exe.stat().st_size / (1024 * 1024)
         print(f"build_overhaul: OK in {dt:.2f}s -> {exe} ({size_mb:.1f} MiB)")
+        # Deploy to run/ so the exe the user launches is never silently stale
+        # (a Dec-10 run/ exe once masked a whole shadow feature set). Refuses
+        # while the game is running (file locked) instead of corrupting it.
+        import shutil as _sh
+        dst = REPO_ROOT / "run" / "totk-overhaul.exe"
+        try:
+            _sh.copyfile(exe, dst)
+            print(f"build_overhaul: deployed -> {dst}")
+        except OSError as e:
+            print(f"build_overhaul: WARNING could not deploy to {dst} ({e}); "
+                  "is the game running? run/ still holds the previous build.")
     return res.returncode
 
 
