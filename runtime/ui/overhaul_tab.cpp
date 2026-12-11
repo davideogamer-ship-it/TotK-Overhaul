@@ -37,7 +37,7 @@ static const char *kDebugNames[] = {
     "13: G-Buffer Roughness + Wet Mask",
     "14: Object Class & Skin/Wet Gate Mask",
     "15: Water Mask & Water SSR Reflections",
-    "16: Unified Sun Visibility (cascade x contact)",
+    "16: Unified Sun Visibility (lum=combined, R=contact, G=cascade shadow)",
 };
 
 static void section_header(const char *title) {

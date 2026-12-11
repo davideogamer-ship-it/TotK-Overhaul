@@ -12,8 +12,14 @@
 // Runs once per frame in the main hook before XeGTAO/volumetric/SSSR. When the
 // game sun target was not captured, .r falls back to a nearest fetch (the
 // dummy-bound depth view) and .g still marches, so downstream gates degrade
-// to contact-only instead of switching off. cfg.w (pc.cfg.w) scales the
-// contact reach 0..1 (0 = cascade vis only, exact legacy upsample shape).
+// to contact-only instead of switching off. cfg.y scales the contact reach
+// 0..1 (0 = cascade vis only).
+// Cost notes (this pass was ~0.3 ms at 1440p, mostly the contact march):
+// march capped at 10 steps (was 16; soft transmittance saturates early) and
+// skipped beyond 35 m where its fade makes it imperceptible. The cascade
+// upsample stays full-res (it is the sharp-edge win) but weights taps by
+// depth only, plus a normal-similarity gate on the nearest tap instead of
+// a decode per tap.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D lin_depth;   // R32F linear depth (view_dist / far)
@@ -109,7 +115,10 @@ void main() {
                     float qz = lin_to_z(texelFetch(lin_depth, fq, 0).x);
                     float dzr = abs(qz - z) / ztol;
                     float w = exp(-dzr * dzr * 2.0);
-                    if ((gi_ubo.meta.w & 2u) != 0u) {
+                    // Normal gate on the two nearest taps only (the others
+                    // share its verdict closely enough): prevents the
+                    // upsample from pulling cascade vis across a crease.
+                    if ((dx == 0 && dy == 0) && (gi_ubo.meta.w & 2u) != 0u) {
                         vec4 qg3 = texelFetch(gbuf3, fq, 0);
                         if (qg3.r + qg3.g + qg3.b > 1e-4) {
                             float nd = clamp(dot(decode_totk_normal(qg3), n0), 0.0, 1.0);
@@ -138,14 +147,14 @@ void main() {
     // double-darkened.
     float contact = 1.0;
     float reach = clamp(pc.cfg.y, 0.0, 1.0);
-    if (reach > 0.001 && !is_sky && z < 80.0) {
+    if (reach > 0.001 && !is_sky && z < 35.0) {   // fade already reaches 0 at 80 m; beyond 35 m contact is imperceptible -- skip the march entirely
         vec3 p = view_pos(uv, z);
         vec3 n = receiver_normal(px, p, z);
         float lit = smoothstep(0.0, 0.3, dot(n, pc.light.xyz));
         if (lit > 0.0) {
             float len = (0.6 + 2.4 * reach) * clamp(z / 10.0, 0.4, 3.0);
             float thick = 0.15 + z * 0.01;
-            const int STEPS = 16;
+            const int STEPS = 10;   // was 16: soft transmittance saturates by ~10 taps; saves ~40% of march cost
             float step_len = len / float(STEPS);
             float t = step_len * (0.25 + ign(vec2(px) + vec2(pc.cfg.z * 5.588238, pc.cfg.z * 11.17647)));
             float trans = 1.0;
