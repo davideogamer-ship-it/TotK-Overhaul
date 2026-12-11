@@ -42,6 +42,8 @@ typedef struct {
     int dof_on;
     int auto_preset;      // 1 = ladder steps the preset from overhaul GPU time (see vk_overhaul.c)
     int auto_budget_100;  // overhaul GPU budget in hundredths of a ms (150 = 1.50 ms)
+    int lexp_on;          // 1 = local exposure pass runs post-DLAA (default 0; OoT ships its version disabled too)
+    int lexp_strength;    // 0..100 (%) master strength of the local EV correction
 } VkOverhaulCfg;
 
 typedef struct {
@@ -57,6 +59,7 @@ typedef struct {
     float water_ms;   // water SSR chain (Hi-Z, trace, resolve, apply)
     float dof_ms;     // bokeh DoF (inside the water hook)
     float vfx_ms;     // post-particle GI / reflections
+    float lexp_ms;    // local exposure (post-DLAA, pre-tonemap)
     uint32_t frame_count;
     int preset_auto;        // 1 while the auto-preset ladder is driving
     int preset_auto_cur;    // ladder's current preset (mirrors cfg.preset while driving)
@@ -83,6 +86,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j);
 int  vk_overhaul_want_vfx_gi(void);
 int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy);  // 1 if reactive mask was written this frame
 void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v);
+int  vk_overhaul_want_local_exposure(void);
+void vk_overhaul_local_exposure_exec(VkExec *ex, const VkExecTarget *color);
 void vk_overhaul_release(void);
 
 #ifdef __cplusplus

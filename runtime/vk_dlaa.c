@@ -301,7 +301,7 @@ int vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available; }
 // (vk_dlaa_swap_img, applied by vk_exec_draw.c tex_info): whichever shader scales, it scales DLSS's picture.
 static struct {
     VkExecTarget color, depth;   // the armed pair, valid in the frame it was armed
-    int armed, done, gbuf, vfx_gi_done; // this frame: armed on the light target, DLAA ran, the G-buffer was drawn, VFX GI ran
+    int armed, done, gbuf, vfx_gi_done, lexp_done; // this frame: armed on the light target, DLAA ran, the G-buffer was drawn, VFX GI ran, local exposure ran
     uint32_t gbuf_w;             // the widest G-buffer's width this frame
     VkImage nodepth;             // this frame: a G-buffer-size target drawn without depth while nothing was armed
     int ended, up;               // this frame: the scene is drawn (jitter over), DLSS wrote the scaled output
@@ -1815,6 +1815,15 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         *j = (VkExecJob){.kind = VK_JOB_VFX_GI};
         return 1;
     }
+    // Local exposure (overhaul 4a): planned at the first pass after the bloom began and the VFX GI job fired
+    // (or never wanted to), so it runs post-DLAA and after VFX GI - the VFX delta still reads the unexposed
+    // scene against the DLSS picture. In place on the armed light target (D.color), before the tonemap draw.
+    // Default off (vk_overhaul_want_local_exposure); if no later pass qualifies this frame it simply never runs.
+    if (D.armed && D.ended && D.bloom && !D.lexp_done && vk_overhaul_want_local_exposure()) {
+        D.lexp_done = 1;
+        *j = (VkExecJob){.kind = VK_JOB_LOCAL_EXPOSURE};
+        return 1;
+    }
     if (!track() || D.done) return 0;
     // The G-buffer: several colour targets with a D32F depth of at least DLAA_SCENE_MIN_W wide. Only the light target drawn after it
     // arms the frame; at night the game draws into the light target alone with the scene depth before the G-buffer too,
@@ -2101,6 +2110,10 @@ void vk_dlaa_exec(VkExec *ex, const VkExecJob *j) {
         vk_overhaul_vfx_gi_exec(ex, &D.color, &D.depth, pre_v);
         return;
     }
+    if (j->kind == VK_JOB_LOCAL_EXPOSURE) {
+        vk_overhaul_local_exposure_exec(ex, &D.color);
+        return;
+    }
     if (j->kind == VK_JOB_DLSS_MASK) {   // the motion depth, then (DLSS, FSR) the reactive mask's copy
         depth_snapshot(ex);
         if (dl_active()) mask_snapshot(ex, &t);
@@ -2186,7 +2199,7 @@ void vk_dlaa_frame(void) {
         D.on = on, D.fg = vk_dlaa_fg_on = fg, D.fsr = fsr;
         if (!kept) {
             // either way the next DLAA frame starts a new history from an unjittered frame
-            D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = D.vfx_gi_done = 0;
+            D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = D.vfx_gi_done = D.lexp_done = 0;
             D.fx_seen = D.fx_open = D.fx_bad = D.fx_comp = 0, D.fx_steady = 0;
             D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
             D.hold = 0;
@@ -2201,7 +2214,7 @@ void vk_dlaa_frame(void) {
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;   // jittered but not resolved: that frame shook
     else if (D.hold) D.hold--;
     if (!D.done) D.jit_ok = 0;
-    D.armed = D.done = D.jit_used = D.gbuf = D.ended = D.up = D.ids_ok = D.vfx_gi_done = 0;
+    D.armed = D.done = D.jit_used = D.gbuf = D.ended = D.up = D.ids_ok = D.vfx_gi_done = D.lexp_done = 0;
     D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
     D.zc_src = VK_NULL_HANDLE;   // the motion depth is this frame's only
     D.cam_addr = 0;

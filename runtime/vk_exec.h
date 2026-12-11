@@ -68,9 +68,10 @@ typedef struct {
 // A record the scan of a chunked replay planned before an op: a contact shadow march (vk_contact.c: vk_contact_plan
 // decides it in replay order, vk_contact_exec records it), or DLSS's copy of the lit scene or its evaluation
 // (vk_dlaa.c: vk_dlaa_plan, vk_dlaa_exec), or frame generation's copy of the picture before the HUD (vk_dlaa.c:
-// vk_dlaa_hud_plan, vk_dlaa_exec), or the overhaul's post-particle VFX GI pass (vk_overhaul_vfx_gi_exec).
+// vk_dlaa_hud_plan, vk_dlaa_exec), or the overhaul's post-particle VFX GI pass (vk_overhaul_vfx_gi_exec), or the
+// overhaul's local exposure pass after the bloom began (vk_overhaul_local_exposure_exec).
 // The chunk that holds the op records it.
-enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS, VK_JOB_FG_HUD, VK_JOB_VFX_GI };
+enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS, VK_JOB_FG_HUD, VK_JOB_VFX_GI, VK_JOB_LOCAL_EXPOSURE };
 typedef struct VkExecJob {
     const void *op;                      // vk_exec.c: the op it precedes in a scanned submission
     uint32_t pos;                        // vk_exec.c: that op's position (VkExec.pos before it), what run_job matches:

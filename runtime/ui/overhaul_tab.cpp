@@ -75,11 +75,11 @@ extern "C" void tab_overhaul(float scale) {
             cfg.enabled ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(0.95f, 0.70f, 0.35f, 1.0f),
             "Status: %s (AO %ux%u, SSSR %ux%u) | GPU: %.2f ms | GI 8MB: %s | SSSR: %s | INSERT",
             cfg.enabled ? "ACTIVE" : "BYPASSED",
-            st.ao_w, st.ao_h, st.ssr_w, st.ssr_h, st.gpu_ms + st.water_ms + st.dof_ms + st.vfx_ms,
+            st.ao_w, st.ao_h, st.ssr_w, st.ssr_h, st.gpu_ms + st.water_ms + st.dof_ms + st.vfx_ms + st.lexp_ms,
             st.gi_active ? "ON" : "OFF",
             st.ssr_active ? "ON" : "OFF");
-        ImGui::TextDisabled("GPU split: Main (AO/SSIL/GI/Fog/SSSR/Composite) %.2f | Water %.2f | DoF %.2f | VFX %.2f ms",
-                            st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms);
+        ImGui::TextDisabled("GPU split: Main (AO/SSIL/GI/Fog/SSSR/Composite) %.2f | Water %.2f | DoF %.2f | VFX %.2f | LocalExp %.2f ms",
+                            st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms, st.lexp_ms);
         if (st.preset_auto) {
             ImGui::TextDisabled("Auto preset: %s (%.2f ms overhaul EMA, budget %.2f ms)",
                                 kPresetNames[st.preset_auto_cur >= 0 && st.preset_auto_cur < 5 ? st.preset_auto_cur : cfg.preset],
@@ -154,6 +154,8 @@ extern "C" void tab_overhaul(float scale) {
     section_header("Atmosphere & Post-Processing");
     if (effect_row("fog", "Volumetric Fog & Shafts", &cfg.fog_on, &cfg.fog_strength, 0, 100, "%d%%")) changed = true;
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
+    if (effect_row("lexp", "Local Exposure (post-DLAA)", &cfg.lexp_on, &cfg.lexp_strength, 0, 100, "%d%%")) changed = true;
+    ImGui::TextDisabled("Bilateral local EV vs fixed mid-grey, +-1 EV clamp; off by default (OoT ships its version disabled).");
     {
         float lod_f = (float)cfg.lod_bias_100 * 0.01f;
         if (ImGui::SliderFloat("Texture Mip LOD Bias (next start)", &lod_f, -1.00f, 0.00f, "%.2f")) {
