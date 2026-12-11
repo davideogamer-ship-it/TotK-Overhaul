@@ -288,6 +288,12 @@ static const char *const known[] = {
     "OVERHAUL_LEXP_STRENGTH",
     "OVERHAUL_LOD_BIAS",
     "OVERHAUL_SHADOW_GATE",
+    "OVERHAUL_VIS_CONTACT",
+    "OVERHAUL_VFX_OCCL",
+    "OVERHAUL_VIS_MODE",
+    "CONTACT_SOFT",
+    "PCSS_MAXR",
+    "PCSS_SEARCH",
     "OVERHAUL_PRESET",
     "OVERHAUL_SKIN",
     "OVERHAUL_SSIL",
@@ -684,6 +690,12 @@ static const struct { const char *key, *section; } sections[] = {
     {"OVERHAUL_LEXP", "overhaul"},
     {"OVERHAUL_LEXP_STRENGTH", "overhaul"},
     {"OVERHAUL_SHADOW_GATE", "overhaul"},
+    {"OVERHAUL_VIS_CONTACT", "overhaul"},
+    {"OVERHAUL_VFX_OCCL", "overhaul"},
+    {"OVERHAUL_VIS_MODE", "overhaul"},
+    {"CONTACT_SOFT", "display"},
+    {"PCSS_MAXR", "display"},
+    {"PCSS_SEARCH", "display"},
 };
 
 // The settings the menu shows: the value in effect when the key is unset, and what the key accepts. The only place a
@@ -749,6 +761,12 @@ static const CfgMeta metas[] = {
     {"OVERHAUL_AUTO_PRESET", "0", "0|1", LIVE}, {"OVERHAUL_AUTO_BUDGET", "150", "30..1000", LIVE},
     {"OVERHAUL_LEXP", "0", "0|1", LIVE}, {"OVERHAUL_LEXP_STRENGTH", "50", "0..100", LIVE},
     {"OVERHAUL_SHADOW_GATE", "0", "0..100", LIVE},
+    {"OVERHAUL_VIS_CONTACT", "60", "0..100", LIVE},
+    {"OVERHAUL_VFX_OCCL", "100", "0..100", LIVE},
+    {"OVERHAUL_VIS_MODE", "1", "0|1", LIVE},
+    {"CONTACT_SOFT", "1", "0|1", RESTART},
+    {"PCSS_MAXR", "0", "0..20", RESTART},
+    {"PCSS_SEARCH", "0", "0..20", RESTART},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE},
     {"FPS60", "1", "0|1", LIVE},

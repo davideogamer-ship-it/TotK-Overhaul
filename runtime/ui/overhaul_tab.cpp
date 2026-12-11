@@ -37,6 +37,7 @@ static const char *kDebugNames[] = {
     "13: G-Buffer Roughness + Wet Mask",
     "14: Object Class & Skin/Wet Gate Mask",
     "15: Water Mask & Water SSR Reflections",
+    "16: Unified Sun Visibility (cascade x contact)",
 };
 
 static void section_header(const char *title) {
@@ -159,6 +160,17 @@ extern "C" void tab_overhaul(float scale) {
     if (ImGui::SliderInt("Shadow integration (sun gate)", &cfg.shadow_gate, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Scales overhaul SSIL/SSR/transmission/skin by the game sun visibility; 0 = off.");
     {
+        bool vm = cfg.vis_mode != 0;
+        if (ImGui::Checkbox("Unified visibility buffer (full-res gate + soft contact)", &vm)) {
+            cfg.vis_mode = vm ? 1 : 0;
+            changed = true;
+        }
+    }
+    if (ImGui::SliderInt("Visibility contact factor", &cfg.vis_contact, 0, 100, "%d%%")) changed = true;
+    ImGui::TextDisabled("Soft screen-space contact term folded into the unified gate; 0 = cascade visibility only.");
+    if (ImGui::SliderInt("VFX light occlusion", &cfg.vfx_occl, 0, 100, "%d%%")) changed = true;
+    ImGui::TextDisabled("Midpoint depth test stops fire/spell light leaking through walls; 0 = legacy unoccluded scatter.");
+    {
         float lod_f = (float)cfg.lod_bias_100 * 0.01f;
         if (ImGui::SliderFloat("Texture Mip LOD Bias (next start)", &lod_f, -1.00f, 0.00f, "%.2f")) {
             cfg.lod_bias_100 = (int)(lod_f * 100.0f - (lod_f < 0 ? 0.5f : -0.5f));
@@ -171,7 +183,7 @@ extern "C" void tab_overhaul(float scale) {
     // --- Section 4: Diagnostics & Maintenance (Collapsible) ---
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Diagnostics & Maintenance")) {
-        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 16)) {
+        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 17)) {
             vk_overhaul_set_cfg(&cfg, 0); // don't persist debug view to totk.ini
         }
         ImGui::Spacing();

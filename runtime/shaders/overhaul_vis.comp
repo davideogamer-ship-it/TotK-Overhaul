@@ -1,0 +1,180 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
+// Clean-room MIT Unified Sun-Visibility Buffer (overhaul_vis.comp).
+// One full-res target every shadow consumer reads identically:
+//   .r = cascade sun visibility, joint-bilateral upsampled from the game's
+//        half-res lighting alpha (depth + G-buffer normal weights, so the
+//        gate edge lands on geometry instead of bleeding ~2 px across it)
+//   .g = overhaul contact-shadow factor (soft occupancy toward the sun,
+//        G-buffer normals, class-masked; 1 = no contact occlusion)
+//   .b = .r * .g (combined sun visibility)
+// Runs once per frame in the main hook before XeGTAO/volumetric/SSSR. When the
+// game sun target was not captured, .r falls back to a nearest fetch (the
+// dummy-bound depth view) and .g still marches, so downstream gates degrade
+// to contact-only instead of switching off. cfg.w (pc.cfg.w) scales the
+// contact reach 0..1 (0 = cascade vis only, exact legacy upsample shape).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D lin_depth;   // R32F linear depth (view_dist / far)
+layout(binding = 1) uniform sampler2D sun_vis;     // half-res lighting target (.a = sun visibility); dummy-bound when absent
+layout(binding = 2) uniform sampler2D gbuf3;       // color[3] normals/material (dummy-bound when absent)
+layout(binding = 3) uniform sampler2D gbuf0;       // color[0] object class (dummy-bound when absent)
+OVERHAUL_GICAM_PREFIX(4)
+} gi_ubo;
+#include "overhaul_depth.glsl"
+layout(binding = 5, rgba16f) uniform writeonly image2D vis_out;
+
+layout(push_constant) uniform Params {
+    vec4 proj;   // x: proj_x, y: proj_y, z: far, w: unused
+    vec4 cfg;    // x: has_sun_vis (0/1), y: contact_reach (0..1), z: frame_phase, w: unused
+    vec4 size;   // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
+    vec4 light;  // xyz: view-space dir toward sun, w: unused
+} pc;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
+}
+
+vec2 to_uv(vec3 p) {
+    float z = -p.z;
+    return vec2(0.5 + 0.5 * p.x * pc.proj.x / z, 0.5 - 0.5 * p.y * pc.proj.y / z);
+}
+
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
+// Receiver normal: G-buffer normal when available, else depth-derived.
+vec3 receiver_normal(ivec2 px, vec3 p, float z) {
+    if ((gi_ubo.meta.w & 2u) != 0u) {
+        vec4 g3 = texelFetch(gbuf3, px, 0);
+        if (g3.r + g3.g + g3.b > 1e-4) return decode_totk_normal(g3);
+    }
+    ivec2 last = ivec2(pc.size.xy) - 1;
+    vec3 pl = view_pos((vec2(clamp(px - ivec2(1, 0), ivec2(0), last)) + 0.5) * pc.size.zw,
+                       lin_to_z(texelFetch(lin_depth, clamp(px - ivec2(1, 0), ivec2(0), last), 0).x));
+    vec3 pr = view_pos((vec2(clamp(px + ivec2(1, 0), ivec2(0), last)) + 0.5) * pc.size.zw,
+                       lin_to_z(texelFetch(lin_depth, clamp(px + ivec2(1, 0), ivec2(0), last), 0).x));
+    vec3 pd = view_pos((vec2(clamp(px - ivec2(0, 1), ivec2(0), last)) + 0.5) * pc.size.zw,
+                       lin_to_z(texelFetch(lin_depth, clamp(px - ivec2(0, 1), ivec2(0), last), 0).x));
+    vec3 pu = view_pos((vec2(clamp(px + ivec2(0, 1), ivec2(0), last)) + 0.5) * pc.size.zw,
+                       lin_to_z(texelFetch(lin_depth, clamp(px + ivec2(0, 1), ivec2(0), last), 0).x));
+    vec3 dx = (abs(pr.z - p.z) < abs(p.z - pl.z)) ? (pr - p) : (p - pl);
+    vec3 dy = (abs(pu.z - p.z) < abs(p.z - pd.z)) ? (pu - p) : (p - pd);
+    vec3 n = cross(dx, dy);
+    float l2 = dot(n, n);
+    if (l2 < 1e-12) return vec3(0.0, 0.0, 1.0);
+    n *= inversesqrt(l2);
+    return dot(n, p) > 0.0 ? -n : n;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+
+    float d0 = texelFetch(lin_depth, px, 0).x;
+    float z = lin_to_z(d0);
+    bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+
+    // --- .r: joint-bilateral upsample of the half-res cascade visibility ---
+    // 2x2 footprint of half-res texels around this pixel, weighted by depth
+    // similarity (relative) + normal similarity + footprint distance. Sky
+    // pixels take the plain bilinear value (no surface to align to).
+    float casc = 1.0;
+    if (pc.cfg.x > 0.5) {
+        if (is_sky) {
+            casc = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+        } else {
+            vec3 p = view_pos(uv, z);
+            vec3 n0 = receiver_normal(px, p, z);
+            ivec2 hp = px >> 1;
+            float ztol = max(0.08, z * 0.04);
+            float acc = 0.0, wsum = 0.0;
+            for (int dy = 0; dy < 2; dy++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    ivec2 hq = hp + ivec2(dx, dy);
+                    ivec2 fq = clamp(hq * 2 + 1, ivec2(0), ivec2(pc.size.xy) - 1);
+                    float qz = lin_to_z(texelFetch(lin_depth, fq, 0).x);
+                    float dzr = abs(qz - z) / ztol;
+                    float w = exp(-dzr * dzr * 2.0);
+                    if ((gi_ubo.meta.w & 2u) != 0u) {
+                        vec4 qg3 = texelFetch(gbuf3, fq, 0);
+                        if (qg3.r + qg3.g + qg3.b > 1e-4) {
+                            float nd = clamp(dot(decode_totk_normal(qg3), n0), 0.0, 1.0);
+                            w *= mix(0.15, 1.0, nd * nd);
+                        }
+                    }
+                    vec2 hcentre = (vec2(hq) + 0.5) * 2.0 * pc.size.zw;
+                    vec2 dxy = (hcentre - uv) / pc.size.zw;
+                    w *= exp(-dot(dxy, dxy) * 0.35);
+                    float hv = texelFetch(sun_vis, hq, 0).a;
+                    acc += hv * w;
+                    wsum += w;
+                }
+            }
+            casc = (wsum > 1e-5) ? clamp(acc / wsum, 0.0, 1.0)
+                                  : clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+        }
+    }
+
+    // --- .g: soft screen-space contact factor toward the sun ---
+    // Same march family as the base contact pass (runtime/shaders/
+    // contact_shadow.comp) but accumulated as transmittance instead of a
+    // binary first hit, with G-buffer normals and class exclusions. This
+    // factor only ever scales overhaul-added light (via the gates); the base
+    // pass still darkens the game's own light in place, so nothing is
+    // double-darkened.
+    float contact = 1.0;
+    float reach = clamp(pc.cfg.y, 0.0, 1.0);
+    if (reach > 0.001 && !is_sky && z < 80.0) {
+        vec3 p = view_pos(uv, z);
+        vec3 n = receiver_normal(px, p, z);
+        float lit = smoothstep(0.0, 0.3, dot(n, pc.light.xyz));
+        if (lit > 0.0) {
+            float len = (0.6 + 2.4 * reach) * clamp(z / 10.0, 0.4, 3.0);
+            float thick = 0.15 + z * 0.01;
+            const int STEPS = 16;
+            float step_len = len / float(STEPS);
+            float t = step_len * (0.25 + ign(vec2(px) + vec2(pc.cfg.z * 5.588238, pc.cfg.z * 11.17647)));
+            float trans = 1.0;
+            for (int i = 0; i < STEPS; i++, t += step_len) {
+                vec3 q = p + pc.light.xyz * t;
+                if (q.z >= -0.05) break;
+                vec2 quv = to_uv(q);
+                if (any(lessThan(quv, vec2(0.0))) || any(greaterThan(quv, vec2(1.0)))) break;
+                ivec2 qpx = ivec2(quv * pc.size.xy);
+                float qd = texelFetch(lin_depth, qpx, 0).x;
+                if (qd <= 0.0 || qd >= 0.995) continue;   // sky gap: no occluder
+                // Water / transparent surfaces never occlude (class check on
+                // the occluder texel when the class buffer is present).
+                if ((gi_ubo.meta.w & 1u) != 0u) {
+                    float oc = texelFetch(gbuf0, qpx, 0).g;
+                    if (oc > 0.251) continue;             // characters don't cast here (cascades own them)
+                }
+                float sz = lin_to_z(qd);
+                float delta = -q.z - sz;
+                if (delta > 0.02 + z * 0.002 && delta < thick) {
+                    float pen = clamp(delta / thick, 0.0, 1.0);
+                    trans *= 1.0 - 0.55 * pen * (1.0 - float(i) / float(STEPS) * 0.5);
+                    if (trans < 0.02) break;
+                }
+            }
+            float fade = 1.0 - smoothstep(40.0, 80.0, z);
+            contact = clamp(mix(1.0, trans, fade * lit * reach), 0.0, 1.0);
+        }
+    }
+
+    imageStore(vis_out, px, vec4(casc, contact, casc * contact, 1.0));
+}

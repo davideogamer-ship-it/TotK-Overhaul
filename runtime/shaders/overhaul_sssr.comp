@@ -98,7 +98,10 @@ vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
 float ssr_shadow_gate(vec2 uv) {
     float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
     if (strength <= 0.001 || gi_ubo.p5_extra[3] < 0.5) return 1.0;
-    float vis = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+    // meta.w bit 4: unified vis buffer (.b combined); else raw half-res (.a).
+    float vis = clamp(((gi_ubo.meta.w & 16u) != 0u)
+        ? textureLod(sun_vis, uv, 0.0).b
+        : textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
     return mix(1.0, 0.25 + 0.75 * vis, strength);
 }
 

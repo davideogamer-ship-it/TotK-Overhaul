@@ -38,7 +38,7 @@
 #include "vk_overhaul.h"
 
 static struct {
-    int read, tried, ok, strength, debug, logged;
+    int read, tried, ok, strength, debug, logged, soft;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -55,6 +55,10 @@ int vk_contact_strength(void) {
     if (!C.read) {   // once: the scan asks at every draw
         int s = cfg_int("TOTK_CONTACT_SHADOWS");
         C.strength = s < 0 ? 0 : s > 100 ? 100 : s;
+        // CONTACT_SOFT (default 1): soft-occupancy march with G-buffer normals
+        // and class masking. 0 = the legacy binary first-hit march, which is
+        // kept byte-identical (same taps, same result) for A/B and rollback.
+        C.soft = cfg_int("TOTK_CONTACT_SOFT") != 0;
         C.read = 1;
     }
     return C.strength;
@@ -67,12 +71,16 @@ static int init(VkCtx *c) {
     const char *e = cfg_get("TOTK_CONTACT_DEBUG");   // 1: the contact shadow factor in grey, 2: the sun visibility
     C.debug = e ? atoi(e) : 0;
     C.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
-    VkDescriptorSetLayoutBinding b[3] = {
+    VkDescriptorSetLayoutBinding b[5] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
@@ -104,7 +112,7 @@ static int init(VkCtx *c) {
         rt_log("vk: contact shadows off: their pipeline could not be created");
         return 0;
     }
-    rt_log("vk: contact shadows on, strength %d%%%s", C.strength,
+    rt_log("vk: contact shadows on, strength %d%%%s%s", C.strength, C.soft ? " (soft occupancy + G-buffer normals)" : " (legacy binary march)",
            C.debug == 2 ? " (debug view: sun visibility)" : C.debug ? " (debug view)" : "");
     return C.ok = 1;
 }
@@ -236,6 +244,7 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     memcpy(pcv, j->pc, sizeof pcv);
     pcv[12] = (float)C.debug;
     pcv[13] = sun ? 1.0f : 0.0f;
+    pcv[14] = C.soft ? 1.0f : 0.0f;
     if (!C.logged) {
         C.logged = 1;
         rt_log("vk: contact shadows on a %ux%u scene, sun toward %.3f %.3f %.3f (view space), far %g; %s", j->scene.width,
@@ -244,15 +253,28 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     }
     VkDescriptorImageInfo ii = {C.sampler, in, VK_IMAGE_LAYOUT_GENERAL}, oi = {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL},
                           si = {C.sampler, sun ? sun : in, VK_IMAGE_LAYOUT_GENERAL};   // not read without a sun view
-    VkWriteDescriptorSet w[3] = {
+    // Soft mode reads the G-buffer normals/class captured by the plan; when
+    // absent (or legacy mode) both slots dummy-bind to the depth view and
+    // the shader never samples them meaningfully (opt.z gates every read).
+    VkImageView g3v = C.soft && j->gbuf3.img ? vk_exec_target_view(j->gbuf3.img, j->gbuf3.format, VK_IMAGE_VIEW_TYPE_2D,
+                                                                   VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
+    VkImageView g0v = C.soft && j->gbuf0.img ? vk_exec_target_view(j->gbuf0.img, j->gbuf0.format, VK_IMAGE_VIEW_TYPE_2D,
+                                                                   VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
+    VkDescriptorImageInfo gi3 = {C.sampler, g3v ? g3v : in, VK_IMAGE_LAYOUT_GENERAL},
+                          gi0 = {C.sampler, g0v ? g0v : in, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[5] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &oi},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si}};
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gi3},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &gi0}};
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.pipe);
-    rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, 3, w);
+    rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, 5, w);
     vkCmdPushConstants(cb, C.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
     vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
     vk_texture_storage_written(j->scene.img);   // the march wrote the scene colour: a fence write-back snapshot made before is stale

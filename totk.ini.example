@@ -330,6 +330,15 @@
 # short way toward the sun through the depth buffer and darkens where something close blocks it, adding the small
 # shadows at feet, under stones and in grass that the shadow maps miss. Read at start.
 # contact_shadows = 0
+# Soft contact shadows (contact_soft): 1 = soft-occupancy march with G-buffer normals and class masking (character
+# occluders skipped, sky gaps never occlude); 0 = the legacy binary first-hit march. Read at start.
+#contact_soft = 1
+# PCSS radius tuning (0 = stock): pcss_maxr widens the widest penumbra disc radius and pcss_search widens the
+# blocker search radius, both in cascade-2 texels (stock 5 and 4). Larger search finds blockers the stock disc
+# misses at shadow edges (softer, more correct penumbrae); larger max radius lets distant soft shadows reach
+# their width. Read at start; needs pcss > 0.
+#pcss_maxr = 0
+#pcss_search = 0
 # Soft sun shadows (PCSS), percent of the default penumbra width (0 to 200; 0 = the game's own four-tap filter): sharp
 # where an object meets the ground and softer the further its shadow falls. The blur keeps its width on the ground
 # from one shadow cascade to the next, so it does not step up where a farther cascade begins. Done in the translated

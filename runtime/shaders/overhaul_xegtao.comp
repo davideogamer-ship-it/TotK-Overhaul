@@ -348,7 +348,11 @@ void main() {
         {
             float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
             if (strength > 0.001 && gi_ubo.p5_extra[3] > 0.5) {
-                float vis = clamp(textureLod(sun_vis, snapped_uv(px), 0.0).a, 0.0, 1.0);
+                // meta.w bit 4: sampler holds the unified vis buffer (.b = cascade x contact);
+                // otherwise the raw half-res target (.a). Mode 0 is byte-identical legacy.
+                float vis = clamp(((gi_ubo.meta.w & 16u) != 0u)
+                    ? textureLod(sun_vis, snapped_uv(px), 0.0).b
+                    : textureLod(sun_vis, snapped_uv(px), 0.0).a, 0.0, 1.0);
                 ssil *= mix(1.0, 0.30 + 0.70 * vis, strength);
             }
         }

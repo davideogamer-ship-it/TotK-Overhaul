@@ -22,7 +22,7 @@ layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: fog_strength (0..1)
     vec4 light;  // xyz: view-space dir toward sun, w: has_sun_vis
     vec4 size;   // x: vol_w, y: vol_h, z: 1/vol_w, w: 1/vol_h
-    vec4 opt;    // x: frame_phase, yzw: reserved
+    vec4 opt;    // x: frame_phase, y: unified vis active (0/1), zw: reserved
 } pc;
 
 
@@ -79,7 +79,9 @@ void main() {
 
     // < 2.4 m foreground guard so Link & near geometry never wash out
     float fg_guard = smoothstep(2.4, 16.0, z);
-    float vis = (pc.light.w > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+    // opt.y: sun_vis sampler holds the unified vis buffer (.b combined,
+    // full-res); otherwise the raw half-res target (.a). Legacy when 0.
+    float vis = (pc.light.w > 0.5) ? ((pc.opt.y > 0.5) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
 
     vec3 vdir = normalize(view_pos(uv, 1.0));
     vec3 vdirW = normalize(gi_ubo.cam_right.xyz * vdir.x + gi_ubo.cam_up.xyz * vdir.y + gi_ubo.cam_back.xyz * vdir.z);
@@ -93,13 +95,38 @@ void main() {
     bool do_gi_vol = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
     float cave_mask = 1.0 - clamp(vis, 0.0, 1.0);
 
+    vec3 sun_dir_v = normalize(pc.light.xyz);
     const int STEPS = 12;
     for (int i = 0; i < STEPS; i++) {
         float t = (float(i) + jitter) / float(STEPS);
         float sample_z = z * t;
         if (pc.light.w > 0.5) {
-            vec2 suv = clamp(uv + vec2(pc.light.x, -pc.light.y) * (0.045 * (1.0 - t)), vec2(0.0), vec2(1.0));
-            float svis = textureLod(sun_vis, suv, 0.0).a;
+            float svis;
+            if (pc.opt.y > 0.5) {
+                // 3D-correct occlusion: march the volume sample toward the sun
+                // in view space and sample visibility at the projected point
+                // (4 taps, transmittance-weighted). Replaces the old fixed
+                // screen-space UV offset, which smeared shafts across edges.
+                vec3 sp = view_pos(uv, sample_z);
+                float trans = 1.0;
+                float vis_acc = 1.0;
+                float step_t = 0.35;
+                for (int k = 0; k < 4; k++) {
+                    vec3 q = sp + sun_dir_v * step_t;
+                    if (q.z >= -0.05) break;
+                    float qz = -q.z;
+                    vec2 quv = vec2(0.5 + 0.5 * q.x * pc.proj.x / qz, 0.5 - 0.5 * q.y * pc.proj.y / qz);
+                    if (any(lessThan(quv, vec2(0.0))) || any(greaterThan(quv, vec2(1.0)))) break;
+                    float qvis = textureLod(sun_vis, quv, 0.0).b;
+                    vis_acc = min(vis_acc, mix(1.0, qvis, trans));
+                    trans *= 0.55 + 0.45 * qvis;
+                    step_t += 0.35 + sample_z * 0.04;
+                }
+                svis = vis_acc;
+            } else {
+                vec2 suv = clamp(uv + vec2(pc.light.x, -pc.light.y) * (0.045 * (1.0 - t)), vec2(0.0), vec2(1.0));
+                svis = textureLod(sun_vis, suv, 0.0).a;
+            }
             shaft += svis * exp(-sample_z * 0.012);
         }
         // Phase 10: 6-tap unshadowed spherical point-light volumetric scattering (torches, fires, lanterns, Brightblooms)

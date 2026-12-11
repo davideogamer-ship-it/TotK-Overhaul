@@ -2861,7 +2861,18 @@ static const float *pcss_params(void) {
         float k100 = k && *k ? (float)atof(k) : 0.025f;
         p[0] = k100 * (float)pct / 100.0f;
         p[1] = 0.35f / 960.0f, p[2] = 5.0f / 960.0f, p[3] = 4.0f / 960.0f;
-        if (pct) rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g)", pct, p[0]);
+        // Tuning overrides (0 = stock radii): TOTK_PCSS_MAXR widens the widest
+        // disc radius, TOTK_PCSS_SEARCH widens the blocker search, both in
+        // cascade-2 texels (the unit p[2]/p[3] are measured in). Wider search
+        // finds blockers PCSS previously missed (softer, more correct
+        // penumbrae on tree/building shadows); wider max radius lets very
+        // soft distant shadows actually reach their width. Values are
+        // clamped so a typo cannot blow the radius to whole-map size.
+        float mxr = (float)cfg_int("TOTK_PCSS_MAXR");
+        if (mxr > 0) { if (mxr > 20) mxr = 20; p[2] = mxr / 960.0f; if (p[2] < p[1]) p[2] = p[1]; }
+        float srch = (float)cfg_int("TOTK_PCSS_SEARCH");
+        if (srch > 0) { if (srch > 20) srch = 20; p[3] = srch / 960.0f; }
+        if (pct) rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g, maxR %.1f tex, search %.1f tex)", pct, p[0], p[2] * 960.0f, p[3] * 960.0f);
     }
     return p;
 }

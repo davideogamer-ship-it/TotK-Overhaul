@@ -45,6 +45,9 @@ typedef struct {
     int lexp_on;          // 1 = local exposure pass runs post-DLAA (default 0; OoT ships its version disabled too)
     int lexp_strength;    // 0..100 (%) master strength of the local EV correction
     int shadow_gate;      // 0..100 (%): scales sun-driven overhaul additions (SSIL/SSR/transmission/skin) by game sun visibility; 0 = off (default)
+    int vis_contact;      // 0..100 (%): soft contact factor folded into the unified visibility buffer (0 = cascade vis only)
+    int vfx_occl;         // 0..100 (%): midpoint occlusion strength for VFX point-light scatter (0 = legacy unoccluded)
+    int vis_mode;         // 0 = gates read the raw half-res sun target (legacy), 1 = gates read the unified full-res visibility buffer
 } VkOverhaulCfg;
 
 typedef struct {
@@ -61,6 +64,7 @@ typedef struct {
     float dof_ms;     // bokeh DoF (inside the water hook)
     float vfx_ms;     // post-particle GI / reflections
     float lexp_ms;    // local exposure (post-DLAA, pre-tonemap)
+    float vis_ms;     // unified sun-visibility buffer build (main hook)
     uint32_t frame_count;
     int preset_auto;        // 1 while the auto-preset ladder is driving
     int preset_auto_cur;    // ladder's current preset (mirrors cfg.preset while driving)

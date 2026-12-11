@@ -133,7 +133,7 @@ void main() {
         return;
     }
     if (dbg == 6) {
-        float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+        float vis = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
         imageStore(scene, px, vec4(vis, vis, vis, 1.0));
         return;
     }
@@ -228,6 +228,21 @@ void main() {
             out_r = mix(vec3(r), vec3(0.15, 0.85, 0.65), wet_amt * 0.6) * 0.30;
         }
         imageStore(scene, px, vec4(out_r, 1.0));
+        return;
+    }
+    if (dbg == 16) {
+        // Unified visibility: green = cascade vis, red = contact factor,
+        // blue = combined. Raw target (.a) when the unified buffer is off.
+        float vis = 1.0;
+        if ((gi_ubo.meta.w & 16u) != 0u && pc.opt.z > 0.5) {
+            vec4 v4 = textureLod(sun_vis, uv, 0.0);
+            imageStore(scene, px, vec4(v4.g, v4.r, v4.b, 1.0) * 0.85);
+        } else if (pc.opt.z > 0.5) {
+            vis = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+            imageStore(scene, px, vec4(vis, vis, vis, 1.0) * 0.85);
+        } else {
+            imageStore(scene, px, vec4(0.85));
+        }
         return;
     }
     if (dbg == 14) {
@@ -395,7 +410,7 @@ void main() {
         // sun-driven share is gated. strength 0 (or no sun target) = legacy.
         float sh_strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
         float sun_vis_f = 1.0;
-        if (sh_strength > 0.001 && pc.opt.z > 0.5) sun_vis_f = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+        if (sh_strength > 0.001 && pc.opt.z > 0.5) sun_vis_f = clamp(((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
         float gate_bounce = mix(1.0, 0.30 + 0.70 * sun_vis_f, sh_strength);
         float gate_spec = mix(1.0, 0.25 + 0.75 * sun_vis_f, sh_strength);
 
@@ -429,11 +444,12 @@ void main() {
 
             // Phase 7: Back-Lit Foliage & Grass Subsurface Translucency (g1_alpha > 0.50 = leaves/grass)
             if (g1_alpha > 0.50 && gi_ubo.sun_dir.w > -0.05 && z < 160.0) {
-                float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+                float vis = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
                 float sun_face = mix(0.25 + 0.75 * vis, vis, sh_strength);
                 float back_lit = pow(clamp(dot(-v, gi_ubo.sun_dir.xyz), 0.0, 1.0), 4.0) * sun_face;
                 float rim_trans = clamp(1.0 - ndotv, 0.0, 1.0) * vis;
                 vec3 sun_tint = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.rgb : vec3(1.12, 1.0, 0.72);
+                // (vis above already selects unified .b when active)
                 vec3 foliage_sss = surf_albedo * sun_tint * (back_lit * 0.42 + rim_trans * 0.12);
                 col += min(foliage_sss, vec3(0.35)) * (1.0 - 0.75 * emissive_protect);
                 // Phase 15 (6b): back-side GI cache term. Offset 1.5 cells along -N
@@ -467,7 +483,7 @@ void main() {
             if (gi_ubo.p5_cfg.z > 0.001 && (obj_class > 0.90 || (obj_class > 0.44 && obj_class < 0.56 && g1_alpha < 0.15))) {
                 float alb_luma = dot(surf_albedo, vec3(0.2126, 0.7152, 0.0722));
                 if (surf_albedo.r > surf_albedo.g * 1.08 && surf_albedo.g > surf_albedo.b * 1.05 && alb_luma > 0.08) {
-                    float vis = (pc.opt.z > 0.5) ? textureLod(sun_vis, uv, 0.0).a : 1.0;
+                    float vis = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
                     float wrap_rim = pow(1.0 - ndotv, 2.2) * mix(0.45 + 0.55 * vis, vis, sh_strength);
                     vec3 sss = vec3(1.0, 0.42, 0.25) * surf_albedo * (wrap_rim * 0.12 + dot(ssil_val, vec3(0.333)) * 0.06);
                     col += min(sss * gi_ubo.p5_cfg.z, vec3(0.10)) * (1.0 - 0.7 * emissive_protect);
