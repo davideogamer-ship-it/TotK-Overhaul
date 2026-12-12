@@ -101,7 +101,6 @@ void main() {
     vec3 best_vfx = vec3(0.0);
     float best_luma = 0.0;
     ivec2 best_xy = clamp(base, ivec2(0), maxFull);
-    bool best_is_held = false;
     bool have_g0 = ((gi_ubo.meta.w & 1u) != 0u);
 
     for (int i = 0; i < 2; i++) {
@@ -109,7 +108,6 @@ void main() {
         vec3 sc = max(texelFetch(scene_final, xy, 0).rgb, vec3(0.0));
         float g0 = have_g0 ? texelFetch(gbuf0, xy, 0).g : 0.0;
         vec3 cand = vec3(0.0);
-        bool cand_is_held = false;
         if (has_pre) {
             vec3 pr = max(texelFetch(pre_vfx, xy, 0).rgb, vec3(0.0));
             vec3 diff = max(sc - pr, vec3(0.0));
@@ -141,22 +139,11 @@ void main() {
         // around a swinging sword, worst over water (Part B reflections).
         // Held items are opaque geometry the game already lights; particle
         // (delta-based) seeding above is unaffected.
-        if (false && cand.r + cand.g + cand.b <= 1e-4 && have_g0 && g0 > 0.58 && g0 < 0.85) {
-            float cl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
-            float cmax = max(sc.r, max(sc.g, sc.b));
-            float cmin = min(sc.r, min(sc.g, sc.b));
-            float chroma = cmax - cmin;
-            if ((cmax > 1.95 && chroma > cmax * 0.45) || (cl > 2.8 && chroma > 0.35)) {
-                cand = sc * 0.85;
-                cand_is_held = true;
-            }
-        }
         float cl = dot(cand, vec3(0.2126, 0.7152, 0.0722));
         if (cl > best_luma) {
             best_luma = cl;
             best_vfx = cand;
             best_xy = xy;
-            best_is_held = cand_is_held;
         }
     }
 
@@ -190,7 +177,7 @@ void main() {
     imageStore(vfx_out, gid, vec4(rad, z));
 
     // Inject into 8 MiB World-Space GI Cache on 1/2 checkerboard (strictly excluding held items & Link!)
-    if (!best_is_held && pc.opt.y > 0.5 && gi_ubo.meta.y != 0u && z > 0.25 && z < 60.0 &&
+    if (pc.opt.y > 0.5 && gi_ubo.meta.y != 0u && z > 0.25 && z < 60.0 &&
         (((gid.x ^ gid.y) & 1) == int(gi_ubo.meta.x & 1u))) {
         if (have_g0 && texelFetch(gbuf0, best_xy, 0).g > 0.60) return;
         vec2 uv = (vec2(best_xy) + 0.5) / pc.dims.zw;
