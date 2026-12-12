@@ -1411,14 +1411,22 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
                     vis_dispatched = 1;
                     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
                 }
-                VkMemoryBarrier2 mb_hz = {
-                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                // Image-scoped barrier (was global): only this mip's writes
+                // feed the next mip's reads. Global barriers flush all
+                // caches GPU-wide (Khronos sync guidance); a single-image
+                // dependency needs only that image's flush/invalidate.
+                VkImageMemoryBarrier2 ib_hz = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .image = O.hiz.img,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1},
                 };
-                VkDependencyInfo dep_hz = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_hz};
+                VkDependencyInfo dep_hz = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_hz};
                 vkCmdPipelineBarrier2(cb, &dep_hz);
                 src_w = dst_w;
                 src_h = dst_h;
@@ -1462,14 +1470,19 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vis, 0, 6, w_vis);
         vkCmdPushConstants(cb, O.lay_vis, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_vis, pc_vis);
         vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
-        VkMemoryBarrier2 mb_vis = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        // Image-scoped (was global): only vis_t writes feed the readers.
+        VkImageMemoryBarrier2 ib_vis = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = O.vis_t.img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
         };
-        VkDependencyInfo dep_vis = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_vis};
+        VkDependencyInfo dep_vis = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_vis};
         vkCmdPipelineBarrier2(cb, &dep_vis);
     }
     if (want_vis) {
@@ -1841,7 +1854,20 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
             rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 3, w_hz);
             vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
             vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
-            vkCmdPipelineBarrier2(cb, &dep);
+            // Image-scoped mip barrier (matches the main-hook build).
+            VkImageMemoryBarrier2 ib_hw = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .image = O.hiz.img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1},
+            };
+            VkDependencyInfo dep_hw = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_hw};
+            vkCmdPipelineBarrier2(cb, &dep_hw);
             src_w = dst_w;
             src_h = dst_h;
         }
