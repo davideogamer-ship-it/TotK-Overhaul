@@ -17,6 +17,7 @@ layout(binding = 5, std430) readonly buffer GiHashGrid {
 OVERHAUL_GICAM_PREFIX(6)
 } gi_ubo;
 #define OVERHAUL_HAS_GI_GRID 1
+#define OVERHAUL_HAS_PROJECT_UV 1
 #include "overhaul_depth.glsl"
 layout(binding = 7) uniform sampler2D hiz_pyr;  // RG32F min/max view-Z pyramid (full_view); has_hiz=0 -> unused
 layout(binding = 8) uniform sampler2D sun_vis;  // half-res lighting target (.a = sun visibility); dummy-bound when unavailable
@@ -35,11 +36,6 @@ vec3 view_pos(vec2 uv, float z) {
     return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
 }
 
-vec2 project_uv(vec3 vp) {
-    float iz = 1.0 / max(-vp.z, 1e-4);
-    vec2 ndc = vec2(vp.x * gi_ubo.proj_info.x * iz, -vp.y * gi_ubo.proj_info.y * iz);
-    return ndc * 0.5 + 0.5;
-}
 
 
 

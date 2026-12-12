@@ -26,6 +26,14 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
+#ifdef OVERHAUL_HAS_PROJECT_UV   // shaders without their own project_uv variant (water_ssr adds a jitter offset)
+vec2 project_uv(vec3 vp) {
+    float iz = 1.0 / max(-vp.z, 1e-4);
+    vec2 ndc = vec2(vp.x * gi_ubo.proj_info.x * iz, -vp.y * gi_ubo.proj_info.y * iz);
+    return ndc * 0.5 + 0.5;
+}
+#endif // OVERHAUL_HAS_PROJECT_UV
+
 #ifdef OVERHAUL_HAS_GI_GRID   // defined by shaders that declare the GiHashGrid SSBO before including this header
 vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
     float cellSize = gi_cell_size(lod);
