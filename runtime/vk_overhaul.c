@@ -1350,8 +1350,9 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     int vis_dispatched = 0;   // set when the early (Hi-Z-overlapped) vis dispatch ran
 
     // Hi-Z pyramid for SSSR skip-ahead + GI probe visibility (Phase 15).
-    // Built here (exec hook) when SSSR or GI is on; the water hook rebuilds it
-    // later in the frame only if water is on (same depth source, same result).
+    // Built here (exec hook) when SSSR or GI is on. The water hook rebuilds it
+    // later from ITS depth snapshot (see vk_overhaul_water_exec) -- the two
+    // snapshots can differ, and sharing one build caused flicker (5d42fde).
     int want_hiz = (d32_v != VK_NULL_HANDLE) && (want_ssr || (eff_gi > 0 && cam_valid));
     float hiz_has = 0.0f;
     if (want_hiz) {
@@ -1842,11 +1843,13 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
 
     if (eff_water > 0 || cfg.debug_view == 15) {
         // Build 5-mip linear view-Z Min/Max pyramid from D32F depth (~0.07 ms on RTX 4070).
-        // Skipped when the exec hook already built it this frame (Phase 15).
-        // NOTE: the skip was documented but never implemented -- the water hook
-        // rebuilt all 5 mips (5 dispatches + 5 barriers) every frame on top of
-        // the main hook's identical build. Guard on hiz_built_frame now.
-        if (O.hiz_built_frame != O.frame_idx) {
+        // ALWAYS rebuilt here (6a restoration, 5d42fde): this hook's depth_v is
+        // the DLAA-time snapshot from vk_dlaa.c, while the main hook built from
+        // the job's lighting-pass depth -- when the two snapshots differ (scene
+        // updates between hooks), reusing the main build caused the
+        // snapshot-mismatch flicker. A perf dedup guard here (8b28ea5) was
+        // reverted for exactly this reason; do not re-add it without proving
+        // both hooks read the identical depth image this frame.
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
         uint32_t src_w = w, src_h = h;
         for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
@@ -1884,7 +1887,6 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
             src_h = dst_h;
         }
         O.hiz_built_frame = O.frame_idx;
-        }  // if (O.hiz_built_frame != O.frame_idx)
 
         uint64_t now_ns = plat_now_ns();
         if (!O.t0_ns) O.t0_ns = now_ns;

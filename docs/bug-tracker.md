@@ -20,11 +20,20 @@ round-2 fix. ADR-002 notes it "confirmed fixed by user" in an earlier pass,
 but the GI-cache sparse-cell mechanism may still bite in other scenes.
 **Status:** verify — night Depths/field soak, watch Link close-up.
 
-### B3 — Water reflection bounce (historical, unresolved per ADR-002)
-Intermittent surface/reflection shifting, camera still or moving; reproduced
-inside debug 15, so water_apply blending is exonerated. Suspects: D32F/lin
-depth timing under sync-ahead, Hi-Z or prev_water_vp interaction.
-**Status:** open, low frequency. Needs a repro capture (flight dump).
+### B3 — Water reflection bounce — RESOLVED (three mechanisms, all logged in ADR-002)
+1. **Camera race (Phase 8):** live guest-memory camera read racing frame N+1
+   under `sync_ahead` (~60px bounce in motion). Fixed: frozen submit-time
+   snapshot via `vk_usnap_bytes`.
+2. **Depth linearization sawtooth (still-camera 5Hz bounce):** `d_lin*z_far`
+   without `z_near` sawtoothed `z_opaque` by 0.90m at 5Hz. Fixed: exact
+   `lin_to_z()` in all 10 compute shaders + D32F `z_scene` in water shaders.
+3. **Snapshot-mismatch flicker (6a restoration `5d42fde`):** main-hook and
+   water-hook Hi-Z builds read *different* depth snapshots; water hook must
+   always rebuild its own. A perf dedup guard (`8b28ea5`) briefly skipped the
+   rebuild and was reverted — do not re-add without proving identical depth
+   images per frame.
+**Status:** resolved. Regression watch: any water flicker report → check
+Hi-Z snapshot provenance first.
 
 ### B4 — PCSS 0019 cost at high `pcss_search`
 Search-16/disc-8 rebuilt translator; user-reported Main-ms rise with the
@@ -61,8 +70,9 @@ apply-mode staged/immediate. Known-good path documented in overhaul_tab.cpp.
   B10G11R11 view (UB). Fixed `7d004b9`.
 - **F4 (audit)** — UBO ring 32→64 slots. `7d004b9`.
 - **F5 (audit)** — `ensure_target_fmt` reuse ignored format. `7d004b9`.
-- **Water Hi-Z double-build** — documented skip never implemented; guarded
-  on `hiz_built_frame`. `8b28ea5`.
+- **Water Hi-Z double-build** — guard added `8b28ea5`, **reverted**: the two
+  hooks read different depth snapshots (see B3.3); unconditional rebuild is
+  load-bearing. Image-scoped mip barriers from that batch kept.
 - **`support_in` typo** — `in[0]` used `pass_h`; plus 4×/draw redundant
   calls memoised. `b64c749` / `8b28ea5`.
 - **PCSS log spam** — float-equality de-dup flicker (105 identical lines).
