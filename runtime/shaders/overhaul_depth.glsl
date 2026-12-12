@@ -17,4 +17,13 @@ float linearize_d32(float d) {
     return clamp(z, 0.05, gi_ubo.proj_info.z);
 }
 
+vec3 decode_totk_normal(vec4 g3) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
+    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
+    vec2 p = vec2(sx * g3.r, sy * g3.g);
+    float d = 2.0 / (1.0 + dot(p, p));
+    return normalize(vec3(p * d, d - 1.0));
+}
+
 #endif // OVERHAUL_DEPTH_GLSL

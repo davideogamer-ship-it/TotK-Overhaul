@@ -98,14 +98,6 @@ float fast_acos(float x) {
     return x >= 0.0 ? r : (3.14159265 - r);
 }
 
-vec3 decode_totk_normal(vec4 g3) {
-    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
-    float sx = ((b & 2u) != 0u) ? 1.0 : -1.0;
-    float sy = ((b & 1u) != 0u) ? 1.0 : -1.0;
-    vec2 p = vec2(sx * g3.r, sy * g3.g);
-    float d = 2.0 / (1.0 + dot(p, p));
-    return normalize(vec3(p * d, d - 1.0));
-}
 
 
 vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {

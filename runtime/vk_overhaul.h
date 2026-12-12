@@ -72,7 +72,6 @@ typedef struct {
     float dof_ms;     // bokeh DoF (inside the water hook)
     float vfx_ms;     // post-particle GI / reflections
     float lexp_ms;    // local exposure (post-DLAA, pre-tonemap)
-    float vis_ms;     // unified sun-visibility buffer build (main hook)
     uint32_t frame_count;
     int preset_auto;        // 1 while the auto-preset ladder is driving
     int preset_auto_cur;    // ladder's current preset (mirrors cfg.preset while driving)
