@@ -42,7 +42,7 @@ original disc-12 build. **Status:** verify — F1 Main ms at Ultra, search 6
 (SPIR-V branch on layer — layer is a per-fragment runtime value, so this
 needs a translator branch, not a loop bound).
 
-### B6 — Startup tonemapping / local-exposure colour flashes (user report, 2026-12-11)
+### B6 — Startup tonemapping / local-exposure colour flashes — RESOLVED (user report 2026-12-11, confirmed fixed 2026-12-12)
 **Report (verbatim):** "when i enter the game the screen seems to change
 tonemapping or local exposure randomly for about a minute or 2 while the
 overhaul is turned on and after those initial minutes it remains stable but
@@ -93,10 +93,10 @@ ordering is unchanged because `D.bloom` is set before DLSS returns there.
 Separate log-noise bug also fixed: PCSS log de-dup state now resets when
 `pct == 0` (INSERT-off zeroing), so re-enable logs exactly once instead of
 bursting on INSERT cycles.
-**Status:** fix landed, needs in-game soak — confirm flashes are gone with
-LEX on at strength 100, and that VFX-GI/LEX ordering still holds in both
-`dlaa_effects_after` modes. If flashes persist with LEX off, reopen
-suspects 1/3/4 with the discriminator runs above.
+**Status:** RESOLVED — user-confirmed fixed in-game 2026-12-12 (flashes gone,
+image otherwise unchanged, stable). Full evidence chain + fix rationale in
+ADR-002 Phase 16. Regression watch: if whole-frame EV flashes recur, check
+LEX arming cadence first, then HDR swap count, then DLSS recreations.
 
 ### B5 — Toggle/INSERT interactions (recently reworked, needs soak)
 INSERT now zeroes/restores PCSS+contact live; tab toggles write base keys
@@ -142,6 +142,9 @@ slider values. Still needs the in-game matrix soak.
   bindings missing. Fixed in live-settings rework (`d93167e` batch).
 - **Stale `run/` exe masking new builds** — build now auto-deploys with
   loud failure. `d93167e`.
+- **B6 startup colour flashes** — LEX gated on `D.bloom` skipped frames where
+  DLSS ended at the effects point; armed on `D.ended` instead (`f235eb9`,
+  ADR-002 Phase 16). PCSS log de-dup reset on zero in the same commit.
 - **Descriptor drift guard** — `tools/check_overhaul_bindings.py` now runs in
   `build_overhaul.py`, `build_game.py`, the pre-commit hook and CI. It caught
   the vis layout swap and is regression-tested against the F2 format drift.
