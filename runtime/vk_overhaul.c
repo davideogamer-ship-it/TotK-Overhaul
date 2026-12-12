@@ -1025,7 +1025,7 @@ static int init_overhaul(VkCtx *c) {
         {"SSSSIBUB",     overhaul_vfx_gi_spv,       sizeof overhaul_vfx_gi_spv,       &O.dsl_vfx_gi,     &O.lay_vfx_gi,     &O.pipe_vfx_gi},
         {"SSSSSSIUBS",  overhaul_vfx_apply_spv,    sizeof overhaul_vfx_apply_spv,    &O.dsl_vfx_apply,  &O.lay_vfx_apply,  &O.pipe_vfx_apply},
         {"SI",          overhaul_local_exposure_spv, sizeof overhaul_local_exposure_spv, &O.dsl_lexp,    &O.lay_lexp,       &O.pipe_lexp},
-        {"SSSSIU",      overhaul_vis_spv,          sizeof overhaul_vis_spv,          &O.dsl_vis,     &O.lay_vis,      &O.pipe_vis},
+        {"SSSSUI",      overhaul_vis_spv,          sizeof overhaul_vis_spv,          &O.dsl_vis,     &O.lay_vis,      &O.pipe_vis},   // UBO@4 (GiCam), image@5 -- was SSSSIU (swap drift, checker-caught)
     };
     int pipes_ok = 1;
     for (size_t pi = 0; pi < sizeof kPipes / sizeof kPipes[0] && pipes_ok; pi++) {
