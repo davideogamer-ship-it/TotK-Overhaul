@@ -108,6 +108,24 @@ overwrite a Screen change. Fixed by refreshing mirrors before drawing,
 guarded so effective zeroes (feature off / INSERT off) do not erase stored
 slider values. Still needs the in-game matrix soak.
 
+### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
+Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`
+on every `images.txt` line), HDR light-target maxima sane (pre-overhaul
+10.75 → post-overhaul 3.78, i.e. the composite is compressing highlights, not
+blowing out), and mean luminance decreases monotonically through the chain
+(73.8 → 70.2 → 63.7 → 59.5 → 59.3 → 59.7 PNG-encoded units) — the overhaul is
+darkening/occluding as designed, final sRGB pass healthy (126.5/117.3/82.5,
+1.1% clipped whites = sky/sun only). Config at dump: Ultra preset, gate 100,
+vis_mode 1, vis_contact 60, LEX on@50, HDR on, DLAA/K, effects_after on,
+PCSS/contact 60.
+Observations: (1) the screenshots' heavy fog wash at dawn is the VolFog look
+(debug 5 territory), not a tonemap fault — whites are sky/sun, blacks are
+unlit ground at 5 AM; (2) debug 16's red contact channel pinned ~1.0 is
+expected in open field (contact only fires within ~2 m of sun-facing
+geometry); (3) nothing in the dump contradicts B1's fix. No new bugs from
+this dump. Still worth an in-game A/B: VolFog strength at dawn vs noon to
+confirm the wash is authored fog, not over-injection.
+
 ## Verification debt (no known bug, unproven areas)
 
 - **V1 — Night over-darkening:** gate + contact + vis at night/moonlight.
