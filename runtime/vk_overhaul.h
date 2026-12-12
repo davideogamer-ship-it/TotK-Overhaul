@@ -87,7 +87,6 @@ void vk_overhaul_get_cfg(VkOverhaulCfg *out);
 void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini);
 int  vk_overhaul_toggle(void);   // returns new enabled state (0 or 1)
 void vk_overhaul_apply_preset(int preset, int save_ini);
-int  vk_overhaul_apply_mode(void);   // 1 = immediate (default), 0 = stage until restart (see vk_overhaul.c)
 void vk_overhaul_reset_defaults(int save_ini);
 void vk_overhaul_clear_gi_cache(void);
 void vk_overhaul_run_test(void);   // F1 Overhaul tab: arm a one-frame dump of the passes (test button)

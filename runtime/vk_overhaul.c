@@ -524,10 +524,6 @@ int vk_overhaul_toggle(void) {
     return next;
 }
 
-int vk_overhaul_apply_mode(void) {
-    load_cfg_once();
-    return O.cfg.apply_mode ? 1 : 0;
-}
 
 void vk_overhaul_apply_preset(int preset, int save_ini) {
     VkOverhaulCfg c;
