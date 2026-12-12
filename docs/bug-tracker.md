@@ -42,6 +42,46 @@ original disc-12 build. **Status:** verify — F1 Main ms at Ultra, search 6
 (SPIR-V branch on layer — layer is a per-fragment runtime value, so this
 needs a translator branch, not a loop bound).
 
+### B6 — Startup tonemapping / local-exposure colour flashes (user report, 2026-12-11)
+**Report (verbatim):** "when i enter the game the screen seems to change
+tonemapping or local exposure randomly for about a minute or 2 while the
+overhaul is turned on and after those initial minutes it remains stable but
+it is random flashes of different color processing that happen in the whole
+world, it started happening around the implementation of pcss and contact
+shadows from the game to the overhaul so it might have to do with the pcss"
+
+- **Window:** first ~1–2 minutes after entering the game; then stable.
+- **Scope:** whole-world colour processing (tonemap-like), random flashes.
+- **Gate:** overhaul ON (INSERT on). Not reported with overhaul off.
+- **Onset correlation (user):** began around the PCSS/contact-shadows move
+  into the Overhaul tab (live PCSS/contact keys, `support_in` PCSS params,
+  translator 0019). User suspects PCSS; unproven.
+- **Current user ini:** `hdr = 1`, `overhaul_lexp = 1`, strength 100 — both
+  HDR tonemap swap and local exposure are live suspects (see below).
+
+**Code-derived suspects to discriminate (not yet reproduced):**
+1. **HDR tonemap shader swap (`vk_hdr.c`):** swap is per compiled variant;
+   variants compiling during the first minutes can flip individual passes
+   between game tonemap and `hdr_tonemap.frag`. Log line
+   `hdr: the game's tonemap shader runs as shaders/hdr_tonemap.frag (N so far)`
+   counts swaps — correlate timestamps with flashes.
+2. **Local exposure arming (`vk_dlaa.c` LEX job):** LEX only arms on frames
+   where `D.bloom` is detected; during startup bloom detection/DLSS feature
+   creation can step in/out, toggling the EV pass frame-to-frame.
+3. **PCSS support-buffer settle (`vk_exec_draw.c`):** `support_in` now carries
+   PCSS params + per-cascade factors; refills occur while camera/cascade
+   measurements settle after load. A wrong transient factor would change
+   shadow darkness globally, not hue — less consistent with a tonemap look.
+4. **DLSS feature recreation:** preset/mode recreation during startup resets
+   DLSS history (`D.reset`), which can flash exposure/colour for a few frames
+   per recreation.
+
+**Discriminators to run:** (a) LEX off, HDR on → flashes? (b) LEX on, HDR off
+→ flashes? (c) PCSS 0 + contact 0 (or INSERT off) → flashes? (d) capture log
+timestamps of `hdr:` swap count, DLSS feature creation and LEX `LocalExp`
+ms during the window. F8 flight dump during a flash would pin the pass.
+**Status:** open — needs the discriminator runs above before any fix.
+
 ### B5 — Toggle/INSERT interactions (recently reworked, needs soak)
 INSERT now zeroes/restores PCSS+contact live; tab toggles write base keys
 directly. **Status:** verify matrix — INSERT off/on × tab toggle off/on ×
