@@ -1,8 +1,9 @@
 // Shared overhaul declarations: GiCam UBO prefix + world-space GI hash grid.
 // Included by runtime/shaders/overhaul_*.comp. The GiCam layout must stay in
 // sync with OvhGiUbo in runtime/vk_overhaul.c (256-byte ring stride); shaders
-// that need sun_dir/env_tint declare them after including this header, before
-// the closing brace via OVERHAUL_GICAM_TAIL. GI cell format must stay identical
+// that need sun_dir/env_tint declare them between OVERHAUL_GICAM_PREFIX(...) and
+// the closing '} gi_ubo;' (the macro intentionally leaves the block open). GI cell
+// format must stay identical
 // between the writer (overhaul_gi_cache.comp) and every reader here.
 #ifndef OVERHAUL_COMMON_GLSL
 #define OVERHAUL_COMMON_GLSL

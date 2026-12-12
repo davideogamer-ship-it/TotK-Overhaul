@@ -2321,6 +2321,7 @@ void vk_overhaul_release(void) {
     if (O.samp_nearest) vkDestroySampler(c->device, O.samp_nearest, NULL);
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
     O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.frame_ready = 0;
+    O.ubo_slot = O.frame_ubo_slot = 0;   // ring phase restarts with the recreated UBO
     O.qpool = VK_NULL_HANDLE;
     O.qpool2 = VK_NULL_HANDLE;
     O.qring = VK_NULL_HANDLE;
