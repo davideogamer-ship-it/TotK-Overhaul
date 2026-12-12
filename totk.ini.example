@@ -669,6 +669,10 @@
 # Default: every cheat off.
 # cheat_0123abcd = 1
 
+# Menu transparency (30..100, default 100 = opaque): how see-through the
+# settings menu window is. Live (Menu tab).
+# menu_alpha = 100
+
 [overhaul]
 # Graphics overhaul (TotK-Overhaul): compute passes inserted after the game's lighting composite
 # (XeGTAO + SSIL bounce, world-space GI cache, stochastic SSR, water SSR, volumetric fog, wet/skin
@@ -694,6 +698,37 @@
 # overhaul_flags = 511
 # Texture mip LOD bias in hundredths (-100..0, default -50 = -0.50). Read at start.
 # overhaul_lod_bias = -50
+# Auto preset ladder: steps the preset up/down to hold the overhaul GPU budget
+# (overhaul_auto_budget, hundredths of a millisecond). Off by default.
+# overhaul_auto_preset = 0
+# overhaul_auto_budget = 150
+# Local exposure (post-DLAA bilateral EV, pre-tonemap). Off by default; subtle
+# by design (see the F1 tab note). Strength 0..100.
+# overhaul_lexp = 0
+# overhaul_lexp_strength = 50
+# Shadow integration gate: scales overhaul-added light (SSIL, SSR confidence,
+# transmission, skin) by the game's sun visibility so it cannot leak across
+# shadow edges. 0 = off (legacy), 100 = full gate. Live.
+# overhaul_shadow_gate = 0
+# Unified visibility buffer: 0 = gate reads the game's half-res sun target;
+# 1 = full-res joint-bilateral upsample with a soft contact term (debug 16).
+# overhaul_vis_mode = 1
+# Soft contact term folded into the unified gate (0..100); 0 = cascade only.
+# overhaul_vis_contact = 60
+# VFX light occlusion: midpoint depth test stops fire/spell light leaking
+# through walls (0 = legacy unoccluded scatter). Live.
+# overhaul_vfx_occl = 100
+# Apply mode: 1 = preset/slider changes land immediately (default);
+# 0 = staged to totk.ini, applied at next start (debug view, INSERT and the
+# shadow toggles below still act live).
+# overhaul_apply_mode = 1
+# Base-game shadow mirrors (the Screen tab's pcss/contact_shadows keys are the
+# canonical effective values; these persist the Overhaul tab's on/off and
+# slider state across restarts). Live.
+# overhaul_pcss_on = 1
+# overhaul_pcss_str = 60
+# overhaul_contact_on = 1
+# overhaul_contact_str = 60
 
 [diagnostics]
 # The console window with the log, as before the loading window. 0: a game run shows the loading window (a panel with
