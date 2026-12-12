@@ -26,4 +26,29 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
+#ifdef OVERHAUL_HAS_GI_GRID   // defined by shaders that declare the GiHashGrid SSBO before including this header
+vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
+                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
+            }
+        }
+    }
+    return vec4(0.0);
+}
+#endif // OVERHAUL_HAS_GI_GRID
+
 #endif // OVERHAUL_DEPTH_GLSL

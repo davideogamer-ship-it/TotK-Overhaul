@@ -16,6 +16,7 @@ layout(binding = 5, std430) readonly buffer GiHashGrid {
 } gi;
 OVERHAUL_GICAM_PREFIX(6)
 } gi_ubo;
+#define OVERHAUL_HAS_GI_GRID 1
 #include "overhaul_depth.glsl"
 layout(binding = 7) uniform sampler2D hiz_pyr;  // RG32F min/max view-Z pyramid (full_view); has_hiz=0 -> unused
 layout(binding = 8) uniform sampler2D sun_vis;  // half-res lighting target (.a = sun visibility); dummy-bound when unavailable
@@ -28,9 +29,6 @@ layout(push_constant) uniform Params {
 } pc;
 
 
-float ign(vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 ndc = uv * 2.0 - 1.0;
@@ -44,10 +42,6 @@ vec2 project_uv(vec3 vp) {
 }
 
 
-float puddle_mask_xz(vec2 xz) {
-    float n = sin(xz.x * 0.65 + sin(xz.y * 0.45)) * cos(xz.y * 0.55 - cos(xz.x * 0.35));
-    return smoothstep(-0.25, 0.55, n);
-}
 
 float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength) {
     uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
@@ -61,28 +55,6 @@ float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float 
     return r;
 }
 
-vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
-    float cellSize = gi_cell_size(lod);
-    ivec3 c = ivec3(floor(wPos / cellSize));
-    uint checksum;
-    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
-    for (uint slot = 0u; slot < 4u; ++slot) {
-        uvec4 e = gi.cells[baseIdx + slot];
-        if (e.x == checksum) {
-            uint slotFrame = e.w >> 1u;
-            bool is_vfx = ((e.w & 1u) != 0u);
-            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
-            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
-            if (age <= ttl) {
-                vec2 rg = unpackHalf2x16(e.y);
-                vec2 bw = unpackHalf2x16(e.z);
-                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
-                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
-            }
-        }
-    }
-    return vec4(0.0);
-}
 
 // Shadow integration (opt-in): scale SSR confidence by the game's sun
 // visibility at the receiver. p5_extra[2] = strength (0 = legacy), [3] = sun

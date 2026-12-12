@@ -20,6 +20,7 @@ OVERHAUL_GICAM_PREFIX(7)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+#define OVERHAUL_HAS_GI_GRID 1
 #include "overhaul_depth.glsl"
 layout(binding = 8) uniform sampler2D hiz_pyr;
 layout(binding = 9, r16f) uniform writeonly image2D water_meta_out;
@@ -32,9 +33,6 @@ layout(push_constant) uniform Params {
 } pc;
 
 
-float ign(vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 u = uv - pc.pad2.xy;
@@ -49,28 +47,6 @@ vec2 project_uv(vec3 vp) {
 }
 
 
-vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
-    float cellSize = gi_cell_size(lod);
-    ivec3 c = ivec3(floor(wPos / cellSize));
-    uint checksum;
-    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
-    for (uint slot = 0u; slot < 4u; ++slot) {
-        uvec4 e = gi.cells[baseIdx + slot];
-        if (e.x == checksum) {
-            uint slotFrame = e.w >> 1u;
-            bool is_vfx = ((e.w & 1u) != 0u);
-            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
-            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
-            if (age <= ttl) {
-                vec2 rg = unpackHalf2x16(e.y);
-                vec2 bw = unpackHalf2x16(e.z);
-                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
-                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
-            }
-        }
-    }
-    return vec4(0.0);
-}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);

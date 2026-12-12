@@ -46,6 +46,15 @@ uint gi_face_bucket(vec3 nW) {
     return (nW.z >= 0.0) ? 4u : 5u;
 }
 
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float puddle_mask_xz(vec2 xz) {
+    float n = sin(xz.x * 0.65 + sin(xz.y * 0.45)) * cos(xz.y * 0.55 - cos(xz.x * 0.35));
+    return smoothstep(-0.25, 0.55, n);
+}
+
 #define OVERHAUL_GICAM_PREFIX(BINDING)     layout(binding = BINDING, std140) uniform GiCam {         vec4 cam_right;         vec4 cam_up;         vec4 cam_back;         vec4 cam_pos;         vec4 proj_info;         uvec4 meta;         vec4 prev_vp[4];         vec4 p5_cfg;         vec4 proj_z;         vec4 proj_w;         vec4 p5_extra;
 
 #endif // OVERHAUL_COMMON_GLSL

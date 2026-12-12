@@ -16,7 +16,7 @@ layout(binding = 3, std430) readonly buffer GiHashGrid {
 } gi;
 OVERHAUL_GICAM_PREFIX(4)
 } gi_ubo;
-#include "overhaul_depth.glsl"
+#include "overhaul_depth.glsl"   // no OVERHAUL_HAS_GI_GRID: this shader keeps its own gi_lookup variant below
 layout(binding = 5) uniform sampler2D gbuf3;                // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
 layout(binding = 6) uniform sampler2D hiz_pyr;             // RG32F min/max view-Z pyramid (full_view); unused when has_hiz=0
 layout(binding = 7) uniform sampler2D gbuf0;                // color[0] classes (character exclusion for GI visibility)
@@ -37,9 +37,6 @@ shared uint  s_color_pk[24][24];
 shared uint  s_g3_pk[24][24];
 shared vec4  s_gi[24][24];   // gi contribution + z, for the 3x3 smoothing below
 
-float ign(vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 ndc = uv * 2.0 - 1.0;

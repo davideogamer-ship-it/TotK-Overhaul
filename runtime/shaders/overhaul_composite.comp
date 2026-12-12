@@ -19,6 +19,7 @@ OVERHAUL_GICAM_PREFIX(9)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+#define OVERHAUL_HAS_GI_GRID 1
 #include "overhaul_depth.glsl"
 layout(binding = 10) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
 layout(binding = 11) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
@@ -63,10 +64,6 @@ vec3 multi_bounce_ao(float ao, vec3 albedo) {
 
 
 
-float puddle_mask_xz(vec2 xz) {
-    float n = sin(xz.x * 0.65 + sin(xz.y * 0.45)) * cos(xz.y * 0.55 - cos(xz.x * 0.35));
-    return smoothstep(-0.25, 0.55, n);
-}
 
 float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength, out float wet_amt) {
     uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
@@ -81,28 +78,6 @@ float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float 
     return r;
 }
 
-vec4 gi_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
-    float cellSize = gi_cell_size(lod);
-    ivec3 c = ivec3(floor(wPos / cellSize));
-    uint checksum;
-    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
-    for (uint slot = 0u; slot < 4u; ++slot) {
-        uvec4 e = gi.cells[baseIdx + slot];
-        if (e.x == checksum) {
-            uint slotFrame = e.w >> 1u;
-            bool is_vfx = ((e.w & 1u) != 0u);
-            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
-            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
-            if (age <= ttl) {
-                vec2 rg = unpackHalf2x16(e.y);
-                vec2 bw = unpackHalf2x16(e.z);
-                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
-                return vec4(max(vec3(rg, bw.x), vec3(0.0)), bw.y * fade);
-            }
-        }
-    }
-    return vec4(0.0);
-}
 
 float lagarde_spec_occ(float ndotv, float ao, float roughness) {
     return clamp(pow(max(ndotv + ao, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
