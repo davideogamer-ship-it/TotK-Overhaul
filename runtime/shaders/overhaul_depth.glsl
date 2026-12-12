@@ -26,6 +26,13 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
+#ifdef OVERHAUL_HAS_VIEW_POS_PC   // shaders whose Params start with vec4 proj (pc.proj.xy = proj_info.xy)
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
+}
+#endif // OVERHAUL_HAS_VIEW_POS_PC
+
 #ifdef OVERHAUL_HAS_VIEW_POS_GIUBO   // shaders whose view_pos unprojects via gi_ubo (others keep pc.proj variants)
 vec3 view_pos(vec2 uv, float z) {
     vec2 ndc = uv * 2.0 - 1.0;

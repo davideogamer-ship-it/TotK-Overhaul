@@ -20,7 +20,7 @@ OVERHAUL_GICAM_PREFIX(9)
     vec4 env_tint;
 } gi_ubo;
 #define OVERHAUL_HAS_GI_GRID 1
-#include "overhaul_depth.glsl"
+
 layout(binding = 10) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
 layout(binding = 11) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
 layout(binding = 12, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
@@ -31,11 +31,9 @@ layout(push_constant) uniform Params {
     vec4 size;   // x: width, y: height, z: 1/width, w: 1/height
     vec4 opt;    // x: fog_strength (0..1), y: debug_view (0..16), z: has_sun_vis, w: ssil_strength
 } pc;
+#define OVERHAUL_HAS_VIEW_POS_PC 1
+#include "overhaul_depth.glsl"
 
-vec3 view_pos(vec2 uv, float z) {
-    vec2 ndc = uv * 2.0 - 1.0;
-    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
-}
 
 vec3 pos_at(ivec2 q) {
     q = clamp(q, ivec2(0), ivec2(pc.size.xy) - 1);

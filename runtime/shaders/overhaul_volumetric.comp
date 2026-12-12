@@ -24,13 +24,12 @@ layout(push_constant) uniform Params {
     vec4 size;   // x: vol_w, y: vol_h, z: 1/vol_w, w: 1/vol_h
     vec4 opt;    // x: frame_phase, y: unified vis active (0/1), zw: reserved
 } pc;
+#define OVERHAUL_HAS_VIEW_POS_PC 1
+#include "overhaul_depth.glsl"
 
 
 
-vec3 view_pos(vec2 uv, float z) {
-    vec2 ndc = uv * 2.0 - 1.0;
-    return vec3(ndc.x * z / pc.proj.x, -ndc.y * z / pc.proj.y, -z);
-}
+
 
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
