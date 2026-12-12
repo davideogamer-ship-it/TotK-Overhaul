@@ -29,6 +29,9 @@ layout(push_constant) uniform Params {
     vec4 extra;  // x: full_w, y: full_h, z: ao_scale (1 or 2), w: has_hiz (0/1)
 } pc;
 
+// LDS budget (F9 audit): 24x24 x (4+4+4+16)B = 16,128 B -- 256 B under the
+// 16 KiB Vulkan-guaranteed minimum. Do NOT add shared arrays without
+// re-checking; exceeding 16 KiB breaks the guaranteed-minimum device class.
 shared float s_depth[24][24];
 shared uint  s_color_pk[24][24];
 shared uint  s_g3_pk[24][24];

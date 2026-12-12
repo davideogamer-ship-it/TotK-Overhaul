@@ -61,7 +61,7 @@ void main() {
     ivec2 maxFull = ivec2(pc.dims.zw) - 1;
     ivec2 xy = clamp(gid * 4 + jit, ivec2(0), maxFull);
 
-    // Exclude Link (253) and held items (160) while allowing interactive golden trees/bushes (125) into the GI cache
+    // Exclude Link (253) and held items (160); NPCs/creatures (125) and world geometry write into the GI cache
     if ((gi_ubo.meta.w & 1u) != 0u && texelFetch(gbuf0, xy, 0).g > 0.60) return;
 
     float d0 = texelFetch(lin_depth, xy, 0).x;

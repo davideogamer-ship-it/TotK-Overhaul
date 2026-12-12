@@ -28,7 +28,7 @@ layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_strength (0..1)
     vec4 light;  // x: 1/ao_w, y: 1/ao_h, z: ao_w, w: ao_h
     vec4 size;   // x: width, y: height, z: 1/width, w: 1/height
-    vec4 opt;    // x: fog_strength (0..1), y: debug_mode (0..6), z: has_sun_vis, w: ssil_strength
+    vec4 opt;    // x: fog_strength (0..1), y: debug_view (0..16), z: has_sun_vis, w: ssil_strength
 } pc;
 
 vec3 view_pos(vec2 uv, float z) {

@@ -32,7 +32,7 @@
 
 #define OVH_GI_CELLS      524288u
 #define OVH_GI_BYTES      ((VkDeviceSize)(OVH_GI_CELLS * 16u))
-#define OVH_UBO_SLOTS     32u
+#define OVH_UBO_SLOTS     64u   // 2 slots/frame (main+water) = 32-frame CPU-write horizon; 16 KB total
 #define OVH_UBO_STRIDE    256u
 #define OVH_GI_CELL_SIZE  0.35f
 #define OVH_HIZ_MIPS      5u
@@ -59,6 +59,7 @@ typedef struct {
     VkDeviceMemory mem;
     VkImageView view;
     uint32_t w, h;
+    VkFormat fmt;       // creation format (F5: reuse must check it, not just w/h)
     int initialized;
 } OvhTarget;
 
@@ -685,7 +686,7 @@ static void destroy_target(VkDevice dev, OvhTarget *t) {
 }
 
 static int ensure_target_fmt(VkCtx *c, OvhTarget *t, uint32_t w, uint32_t h, VkFormat fmt, const char *label) {
-    if (t->img && t->w == w && t->h == h) return 1;
+    if (t->img && t->w == w && t->h == h && t->fmt == fmt) return 1;
     if (t->img) {
         vkDeviceWaitIdle(c->device);
         destroy_target(c->device, t);
@@ -742,6 +743,7 @@ static int ensure_target_fmt(VkCtx *c, OvhTarget *t, uint32_t w, uint32_t h, VkF
     }
     t->w = w;
     t->h = h;
+    t->fmt = fmt;
     t->initialized = 0;
     rt_log("vk_overhaul: allocated DEVICE_LOCAL %s target %ux%u", label, w, h);
     return 1;
@@ -1054,7 +1056,7 @@ static int init_overhaul(VkCtx *c) {
         .queryCount = 2,
     };
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool) != VK_SUCCESS) O.qpool = VK_NULL_HANDLE;
-    qci.queryCount = 7;   // 0-2 water, 3 dof start, 4 water end, 5-6 local exposure
+    qci.queryCount = 7;   // 0 water start, 1 dof start, 2 water end, 3-4 vfx gi, 5-6 local exposure (see O.qpool2 uses)
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qpool2) != VK_SUCCESS) O.qpool2 = VK_NULL_HANDLE;
     qci.queryCount = OVH_QRING_FRAMES * OVH_QRING_QPF;
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qring) != VK_SUCCESS) O.qring = VK_NULL_HANDLE;
@@ -1118,7 +1120,11 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     }
 
     int tier = preset_shader_tier(cfg.preset);
-    if (j->scene.width < 2000 && tier == 0) tier = 1; // keep AO/SSIL at full render res under DLSS scaling
+    // Quality floor (F6 audit note): below 2000 px internal res (DLSS modes),
+    // tier 0 (Performance) is promoted to tier 1 so AO/SSIL stay at render res
+    // instead of quarter-res mush. Cost labels in the UI are therefore
+    // resolution-dependent by design.
+    if (j->scene.width < 2000 && tier == 0) tier = 1;
     int eff_ao    = cfg.ao_on    ? cfg.ao_strength    : 0;
     int eff_ssil  = cfg.ssil_on  ? cfg.ssil_strength  : 0;
     int eff_gi    = cfg.gi_on    ? cfg.gi_strength    : 0;
@@ -1576,7 +1582,13 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     VkMemoryBarrier2 mb_mid = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        // F1 (audit): include the reader accesses too -- 1A/1B/1C sample the
+        // scene and read gi_buf before this barrier; without them in src the
+        // driver may overlap those reads with the GI-inject/composite writes
+        // that follow (WAR hazard). Reads precede writes within each
+        // workgroup, so this extends the wait negligibly.
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
     };
@@ -2099,7 +2111,13 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
     VkMemoryBarrier2 mb_mid = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        // F1 (audit): include the reader accesses too -- 1A/1B/1C sample the
+        // scene and read gi_buf before this barrier; without them in src the
+        // driver may overlap those reads with the GI-inject/composite writes
+        // that follow (WAR hazard). Reads precede writes within each
+        // workgroup, so this extends the wait negligibly.
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
     };
@@ -2114,7 +2132,7 @@ void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExec
         float pc_va[16] = {
             (float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
             (float)eff_water * 0.01f, (float)eff_ssr * 0.01f,
-            (float)(eff_ssil + eff_gi) * 0.005f, (float)(O.frame_idx & 63u),
+            (float)(eff_ssil + eff_gi) * 0.005f, (float)(O.frame_idx & 63u),   // half composite's 0.01: VFX scatter is additive garnish, keep it subtle
             (float)cfg.vfx_occl * 0.01f, (O.vis_t.img && cfg.vis_mode != 0 && cfg.shadow_gate > 0) ? 1.0f : 0.0f,
             0, 0, 0, 0, 0, 0,
         };
@@ -2310,6 +2328,7 @@ void vk_overhaul_release(void) {
     O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.frame_ready = 0;
     O.qpool = VK_NULL_HANDLE;
     O.qpool2 = VK_NULL_HANDLE;
+    O.qring = VK_NULL_HANDLE;
     O.q2_w_primed = O.q2_v_primed = O.q2_l_primed = 0;
     O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = VK_NULL_HANDLE;
     O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = VK_NULL_HANDLE;
