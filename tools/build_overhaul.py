@@ -197,9 +197,18 @@ def emit_ninja() -> Path:
     return ninja_path
 
 
+def check_overhaul_bindings() -> None:
+    """Fail fast on host/shader descriptor drift (the F2-class bug the checker caught)."""
+    script = REPO_ROOT / "tools" / "check_overhaul_bindings.py"
+    res = subprocess.run([sys.executable, str(script)], check=False)
+    if res.returncode != 0:
+        sys.exit("build_overhaul: descriptor binding check failed; fix vk_overhaul.c kPipes or the shader layout() declarations.")
+
+
 def main() -> int:
     t0 = time.perf_counter()
     ensure_overhaul_shaders()
+    check_overhaul_bindings()
     emit_ninja()
     res = subprocess.run([str(NINJA), "-C", str(BUILD_DIR)], check=False)
     dt = time.perf_counter() - t0

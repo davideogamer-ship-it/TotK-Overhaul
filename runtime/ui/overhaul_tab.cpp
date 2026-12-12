@@ -1,9 +1,13 @@
 // Native F1 ImGui "Overhaul" tab for TotK-Overhaul.
 #include "imgui.h"
 #include "vk_overhaul.h"
+extern "C" {
 #include "cfg.h"
+}
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 static const char *kPresetNames[] = {
     "Performance",
@@ -70,6 +74,23 @@ extern "C" void tab_overhaul(float scale) {
     VkOverhaulCfg cfg;
     VkOverhaulStats st;
     vk_overhaul_get_cfg(&cfg);
+    // B5 sync: the Screen tab writes the canonical base-game keys directly,
+    // while this tab edits overhaul mirrors. Refresh the mirrors from cfg
+    // before drawing so a Screen-tab change is never displayed stale or
+    // overwritten by the next struct commit. Guarded: effective canonical
+    // strengths are zero while their feature toggle is off or INSERT has
+    // disabled the overhaul; in those states the mirrors must keep the
+    // stored slider values. Soft/radius keys are not gated by those zeroes.
+    {
+        const char *v;
+        if (cfg.enabled && cfg.pcss_on && (v = cfg_get("TOTK_PCSS")) != NULL)
+            cfg.pcss_strength = std::max(0, std::min(200, std::atoi(v)));
+        if (cfg.enabled && cfg.contact_on && (v = cfg_get("TOTK_CONTACT_SHADOWS")) != NULL)
+            cfg.contact_strength = std::max(0, std::min(100, std::atoi(v)));
+        if ((v = cfg_get("TOTK_CONTACT_SOFT")) != NULL) cfg.contact_soft = atoi(v) != 0 ? 1 : 0;
+        if ((v = cfg_get("TOTK_PCSS_MAXR")) != NULL) cfg.pcss_maxr = std::max(0, std::min(20, std::atoi(v)));
+        if ((v = cfg_get("TOTK_PCSS_SEARCH")) != NULL) cfg.pcss_search = std::max(0, std::min(20, std::atoi(v)));
+    }
     vk_overhaul_get_stats(&st);
 
     if (st.hook_active) {

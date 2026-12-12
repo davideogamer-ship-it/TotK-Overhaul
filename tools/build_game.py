@@ -83,6 +83,7 @@ import hostmem
 import romfs_index
 from build_shaders import stale as stale_shaders
 from check_content import GENERATED_MARKER
+from check_overhaul_bindings import main as check_overhaul_bindings_main
 
 WIN = os.name == 'nt'
 if not WIN:
@@ -1225,6 +1226,8 @@ def main():
     stale = stale_shaders(RUNTIME)
     if stale:
         sys.exit(f'{stale[0]}: its SPIR-V header no longer matches; run python tools/build_shaders.py')
+    if check_overhaul_bindings_main():
+        sys.exit('overhaul descriptor bindings do not match vk_overhaul.c kPipes; run python tools/check_overhaul_bindings.py --verbose')
     skip = {s for s in args.skip_runtime.split(',') if s}
     main_out = (ROOT / 'build' / args.version).resolve()
     pairs, skipped = None, []

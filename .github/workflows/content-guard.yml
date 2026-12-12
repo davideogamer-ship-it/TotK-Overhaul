@@ -13,3 +13,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tools/check_content.py
+      - run: python tools/check_overhaul_bindings.py

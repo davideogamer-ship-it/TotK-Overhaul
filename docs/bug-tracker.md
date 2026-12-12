@@ -46,6 +46,11 @@ needs a translator branch, not a loop bound).
 INSERT now zeroes/restores PCSS+contact live; tab toggles write base keys
 directly. **Status:** verify matrix — INSERT off/on × tab toggle off/on ×
 apply-mode staged/immediate. Known-good path documented in overhaul_tab.cpp.
+Static trace found a mirror-sync hazard: Screen-tab writes canonical keys
+while the Overhaul tab edited cached mirrors, so a later struct commit could
+overwrite a Screen change. Fixed by refreshing mirrors before drawing,
+guarded so effective zeroes (feature off / INSERT off) do not erase stored
+slider values. Still needs the in-game matrix soak.
 
 ## Verification debt (no known bug, unproven areas)
 
@@ -81,3 +86,6 @@ apply-mode staged/immediate. Known-good path documented in overhaul_tab.cpp.
   bindings missing. Fixed in live-settings rework (`d93167e` batch).
 - **Stale `run/` exe masking new builds** — build now auto-deploys with
   loud failure. `d93167e`.
+- **Descriptor drift guard** — `tools/check_overhaul_bindings.py` now runs in
+  `build_overhaul.py`, `build_game.py`, the pre-commit hook and CI. It caught
+  the vis layout swap and is regression-tested against the F2 format drift.
