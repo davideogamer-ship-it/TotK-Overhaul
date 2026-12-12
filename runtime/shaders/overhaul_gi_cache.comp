@@ -13,6 +13,7 @@ layout(binding = 2, std430) buffer GiHashGrid {
 } gi;
 OVERHAUL_GICAM_PREFIX(3)
 } gi_ubo;
+#define OVERHAUL_HAS_VIEW_POS_GIUBO 1
 #include "overhaul_depth.glsl"
 layout(binding = 4) uniform sampler2D gbuf3;      // color[3] RGBA8_UNORM (stereographic normal + roughness/AO)
 layout(binding = 5) uniform sampler2D gbuf0;      // color[0] RGBA8_UNORM (.g = object class ID)
@@ -30,10 +31,6 @@ layout(push_constant) uniform Params {
 
 
 
-vec3 view_pos(vec2 uv, float z) {
-    vec2 ndc = uv * 2.0 - 1.0;
-    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
-}
 
 vec3 pos_at(ivec2 q, ivec2 maxFull) {
     q = clamp(q, ivec2(0), maxFull);

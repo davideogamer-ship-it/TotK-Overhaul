@@ -26,6 +26,13 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
+#ifdef OVERHAUL_HAS_VIEW_POS_GIUBO   // shaders whose view_pos unprojects via gi_ubo (others keep pc.proj variants)
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * z / gi_ubo.proj_info.x, -ndc.y * z / gi_ubo.proj_info.y, -z);
+}
+#endif // OVERHAUL_HAS_VIEW_POS_GIUBO
+
 #ifdef OVERHAUL_HAS_PROJECT_UV   // shaders without their own project_uv variant (water_ssr adds a jitter offset)
 vec2 project_uv(vec3 vp) {
     float iz = 1.0 / max(-vp.z, 1e-4);
