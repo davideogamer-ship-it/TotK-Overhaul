@@ -163,6 +163,13 @@ confirm the wash is authored fog, not over-injection.
 - **B6 startup colour flashes** — LEX gated on `D.bloom` skipped frames where
   DLSS ended at the effects point; armed on `D.ended` instead (`f235eb9`,
   ADR-002 Phase 16). PCSS log de-dup reset on zero in the same commit.
+- **Stale 0.5.1 lifted objects (version-string drift)** — source merged to
+  0.5.2 on Dec 10 but the fast-relink cache (`F:/Games/TOTK/build-cache`)
+  still held Dec 4 objects, so the overlay/log read `0.5.1+889da4e7`.
+  Refreshed by re-lift + `build_game.py` v143 rebuild + fast relink
+  2026-12-12 (backup in `build/backup-pre052/`, branch
+  `backup/pre-052-refresh-20261212`). Overlay now reads 0.5.2. See
+  ADR-002 Phase 17.
 - **Descriptor drift guard** — `tools/check_overhaul_bindings.py` now runs in
   `build_overhaul.py`, `build_game.py`, the pre-commit hook and CI. It caught
   the vis layout swap and is regression-tested against the F2 format drift.
