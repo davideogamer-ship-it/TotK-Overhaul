@@ -232,7 +232,6 @@ static struct {
     int auto_cooldown;        // frames to wait after a step before the next
     int auto_cur_preset;      // preset the ladder currently believes is applied
     uint32_t frame_idx;
-    uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (diagnostics only)
 } O = {
     .cfg = {
         .enabled = 1,
@@ -1435,7 +1434,6 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
                 src_h = dst_h;
             }
             hiz_has = 1.0f;
-            O.hiz_built_frame = O.frame_idx;
         }
     }
     // Valid fallback view when Hi-Z was not built (shaders gate on has_hiz).
@@ -1882,7 +1880,6 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
             src_w = dst_w;
             src_h = dst_h;
         }
-        O.hiz_built_frame = O.frame_idx;
 
         uint64_t now_ns = plat_now_ns();
         if (!O.t0_ns) O.t0_ns = now_ns;
