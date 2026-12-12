@@ -183,7 +183,6 @@ static struct {
     int ao_hist_idx;
     int ssr_hist_idx;
     int water_hist_idx;
-    uint64_t frame_c4_addr;
     int prev_vp_valid;
     float prev_cam_vp[16];
     int prev_water_vp_valid;
@@ -232,7 +231,6 @@ static struct {
     int auto_frames;          // consecutive ladder-eligible frames seen
     int auto_cooldown;        // frames to wait after a step before the next
     int auto_cur_preset;      // preset the ladder currently believes is applied
-    uint32_t auto_last_frame; // frame_idx of the last ladder decision
     uint32_t frame_idx;
     uint32_t hiz_built_frame;  // frame_idx when Hi-Z was last built (diagnostics only)
 } O = {
@@ -661,7 +659,6 @@ static void auto_preset_step(void) {
     O.auto_cur_preset = next;
     O.auto_frames = 0;
     O.auto_cooldown = 90;
-    O.auto_last_frame = O.frame_idx;
     rt_log("vk_overhaul: auto preset %d -> %d (overhaul %.2f ms vs budget %.2f ms)",
            cfg.preset, next, (double)O.auto_ema_ms, (double)budget);
 }
@@ -1263,7 +1260,6 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     O.frame_gbuf3_img = j->gbuf3.img;
     O.frame_gbuf3_fmt = j->gbuf3.format;
     O.frame_ubo_slot = ubo_slot;
-    O.frame_c4_addr = j->cam_addr;
     O.frame_w = j->scene.width;
     O.frame_h = j->scene.height;
     O.frame_ready = 1;
