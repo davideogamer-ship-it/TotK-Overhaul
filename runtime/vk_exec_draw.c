@@ -2836,15 +2836,42 @@ static void pcss_cascades(const VkExec *ex, float out[8]);
 
 // What support_fill reads: viewport size, point size, and the soft shadows' per-cascade factors (pcss_cascades).
 static void support_in(const VkExec *ex, float in[SUP_IN]) {
+    // Cache: support_in is asked up to 4x per draw (bind_sig hash, fast-bind
+    // check, bind_resources, MQ path), each re-running pcss_cascades (camera
+    // measure + cache lookup) and pcss_params (cfg_version atomic + possible
+    // re-parse). The inputs only change with the camera block, viewport,
+    // point size or cfg_version, so memoise on exactly those. This was a
+    // measurable chunk of replay CPU time every frame.
+    static float cache[SUP_IN];
+    static unsigned cache_ver;
+    static uint64_t cache_cam;      // c4 guest address (0 = none seen)
+    static float cache_vp[6];       // pass_w, pass_h, point_size, vp[2], vp[3], pass_scale
+    static int cache_valid;
+    const p_bind_buf *cb = &ex->ubo[NVN_STAGE_FS][1];
+    uint64_t cam_addr = (cb->size == 0x940) ? cb->addr : 0;
     float k = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
-    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_w;
-    in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
-    in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
+    float vp2 = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_w;
+    float vp3 = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
+    float ps = ex->point_size > 0 ? ex->point_size : 1.0f;
+    unsigned ver = cfg_version();
+    if (cache_valid && ver == cache_ver && cam_addr == cache_cam &&
+        vp2 == cache_vp[0] && vp3 == cache_vp[1] && ps == cache_vp[2] &&
+        (float)ex->pass_w == cache_vp[3] && (float)ex->pass_h == cache_vp[4] && k == cache_vp[5]) {
+        memcpy(in, cache, sizeof cache);
+        return;
+    }
+    in[0] = vp2;
+    in[1] = vp3;
+    in[2] = ps;
     pcss_cascades(ex, in + 3);
     // The pcss params ride along so a menu change (cfg_version) differs in
     // `in` and the support buffer refills through the existing MX_NE path.
     const float *pp = pcss_params();
     in[11] = pp[0]; in[12] = pp[1]; in[13] = pp[2]; in[14] = pp[3];
+    memcpy(cache, in, sizeof cache);
+    cache_ver = ver; cache_cam = cam_addr; cache_valid = 1;
+    cache_vp[0] = vp2; cache_vp[1] = vp3; cache_vp[2] = ps;
+    cache_vp[3] = (float)ex->pass_w; cache_vp[4] = (float)ex->pass_h; cache_vp[5] = k;
 }
 
 // TOTK_PCSS (percent, 0 = off): the pcss field of the support buffer, which translator patch 0010 reads in every

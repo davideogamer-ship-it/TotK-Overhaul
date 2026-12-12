@@ -1340,6 +1340,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     }
 
     float phase = (float)(O.frame_idx & 63u);
+    VkDescriptorImageInfo di_depth_n = {O.samp_nearest, depth_v, VK_IMAGE_LAYOUT_GENERAL};
+    int vis_dispatched = 0;   // set when the early (Hi-Z-overlapped) vis dispatch ran
 
     // Hi-Z pyramid for SSSR skip-ahead + GI probe visibility (Phase 15).
     // Built here (exec hook) when SSSR or GI is on; the water hook rebuilds it
@@ -1379,6 +1381,36 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
                 rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 3, w_hz);
                 vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
                 vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
+                if (m == 0u && want_vis) {
+                    // Vis early dispatch: vis reads only depth/G-buffer/sun
+                    // (all ready), so it runs concurrently with Hi-Z mips 1-4
+                    // and the mip barriers below order its writes before the
+                    // Pass 1A readers -- saving one full pipeline drain/frame.
+                    VkDescriptorImageInfo di_vis_w0 = {VK_NULL_HANDLE, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
+                    VkDescriptorImageInfo di_g0e = {O.samp_nearest, gbuf0_v ? gbuf0_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                    VkDescriptorImageInfo di_g3e = {O.samp_nearest, gbuf3_v ? gbuf3_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                    VkDescriptorImageInfo di_sune = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                    float pc_vise[16] = {
+                        j->pc[0], j->pc[1], j->pc[2], 0.0f,
+                        sun_v ? 1.0f : 0.0f, (float)cfg.vis_contact * 0.01f, phase, 0.0f,
+                        (float)j->scene.width, (float)j->scene.height, 1.0f / (float)j->scene.width, 1.0f / (float)j->scene.height,
+                        j->pc[4], j->pc[5], j->pc[6], 0.0f,
+                    };
+                    VkWriteDescriptorSet w_vise[6] = {
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sune},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3e},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0e},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_vis_w0},
+                    };
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_vis);
+                    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vis, 0, 6, w_vise);
+                    vkCmdPushConstants(cb, O.lay_vis, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_vise, pc_vise);
+                    vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
+                    vis_dispatched = 1;
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
+                }
                 VkMemoryBarrier2 mb_hz = {
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1399,7 +1431,6 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     VkDescriptorImageInfo di_hiz_full = {O.samp_nearest, (hiz_has > 0.5f && O.hiz.full_view) ? O.hiz.full_view : depth_v, VK_IMAGE_LAYOUT_GENERAL};
 
     VkDescriptorImageInfo di_sun = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo di_depth_n = {O.samp_nearest, depth_v, VK_IMAGE_LAYOUT_GENERAL};
 
     // --- Pass 0: Unified sun-visibility buffer (Tier 2) ---
     // Full-res joint-bilateral cascade upsample + soft contact factor, built
@@ -1407,7 +1438,9 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     // when debug 16 needs it. Consumers select .a vs .b via meta bit4, so
     // gate-off paths remain byte-identical legacy behaviour.
     int vis_active = 0;
-    if (want_vis) {
+    if (want_vis && !vis_dispatched) {
+        // Late dispatch (Hi-Z off, so no overlap available): build here with
+        // its own barrier before the Pass 1A readers.
         VkDescriptorImageInfo di_vis_w = {VK_NULL_HANDLE, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo di_g0v = {O.samp_nearest, gbuf0_v ? gbuf0_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo di_g3v = {O.samp_nearest, gbuf3_v ? gbuf3_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
@@ -1438,12 +1471,13 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         };
         VkDependencyInfo dep_vis = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_vis};
         vkCmdPipelineBarrier2(cb, &dep_vis);
+    }
+    if (want_vis) {
         // Consumers read .b (combined) through the same sampler slot; shaders
         // select the channel via meta bit4 so mode 0 / gate 0 stays legacy.
         // The binding itself always swaps to the built buffer: debug 16 reads
         // .r/.g/.b from it via bit5 even at gate 0, while gate consumers stay
-        // on .a semantics via bit4/p5_extra. (Previously di_sun stayed on the
-        // raw target at gate 0, so debug 16 showed the raw lighting RGB.)
+        // on .a semantics via bit4/p5_extra.
         di_sun = (VkDescriptorImageInfo){O.samp_linear, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
         vis_active = (cfg.vis_mode != 0 && cfg.shadow_gate > 0) ? 1 : 0;
     }
@@ -1782,8 +1816,12 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
     VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
 
     if (eff_water > 0 || cfg.debug_view == 15) {
-        // Build 5-mip linear view-Z Min-Z pyramid from D32F depth (~0.07 ms on RTX 4070).
+        // Build 5-mip linear view-Z Min/Max pyramid from D32F depth (~0.07 ms on RTX 4070).
         // Skipped when the exec hook already built it this frame (Phase 15).
+        // NOTE: the skip was documented but never implemented -- the water hook
+        // rebuilt all 5 mips (5 dispatches + 5 barriers) every frame on top of
+        // the main hook's identical build. Guard on hiz_built_frame now.
+        if (O.hiz_built_frame != O.frame_idx) {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
         uint32_t src_w = w, src_h = h;
         for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
@@ -1808,6 +1846,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
             src_h = dst_h;
         }
         O.hiz_built_frame = O.frame_idx;
+        }  // if (O.hiz_built_frame != O.frame_idx)
 
         uint64_t now_ns = plat_now_ns();
         if (!O.t0_ns) O.t0_ns = now_ns;
