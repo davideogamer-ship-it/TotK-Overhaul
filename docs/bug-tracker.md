@@ -80,7 +80,23 @@ shadows from the game to the overhaul so it might have to do with the pcss"
 → flashes? (c) PCSS 0 + contact 0 (or INSERT off) → flashes? (d) capture log
 timestamps of `hdr:` swap count, DLSS feature creation and LEX `LocalExp`
 ms during the window. F8 flight dump during a flash would pin the pass.
-**Status:** open — needs the discriminator runs above before any fix.
+**Evidence update (2026-12-12, code + latest log):** the LEX suspect is now
+code-confirmed as a real arming gap. With `dlaa_effects_after = 1`, DLSS can
+end the scene at `effects_point()` (`D.done = 1`) without `D.bloom` ever
+being set; LEX was gated on `D.bloom`, so it was skipped on those frames and
+toggled as `fx_steady` built/broke during startup — matching the 1–2 minute
+whole-frame EV flash window. Latest log rules out the other suspects as
+primary causes: HDR tonemap swap count stays at 1, DLSS feature creation
+occurs once, no preset recreations. Fix landed: LEX now arms on
+`D.armed && D.ended` (still after VFX-GI, still once per frame); bloom-path
+ordering is unchanged because `D.bloom` is set before DLSS returns there.
+Separate log-noise bug also fixed: PCSS log de-dup state now resets when
+`pct == 0` (INSERT-off zeroing), so re-enable logs exactly once instead of
+bursting on INSERT cycles.
+**Status:** fix landed, needs in-game soak — confirm flashes are gone with
+LEX on at strength 100, and that VFX-GI/LEX ordering still holds in both
+`dlaa_effects_after` modes. If flashes persist with LEX off, reopen
+suspects 1/3/4 with the discriminator runs above.
 
 ### B5 — Toggle/INSERT interactions (recently reworked, needs soak)
 INSERT now zeroes/restores PCSS+contact live; tab toggles write base keys

@@ -1815,11 +1815,15 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         *j = (VkExecJob){.kind = VK_JOB_VFX_GI};
         return 1;
     }
-    // Local exposure (overhaul 4a): planned at the first pass after the bloom began and the VFX GI job fired
-    // (or never wanted to), so it runs post-DLAA and after VFX GI - the VFX delta still reads the unexposed
-    // scene against the DLSS picture. In place on the armed light target (D.color), before the tonemap draw.
+    // Local exposure (overhaul 4a): planned at the first pass after the scene ended (DLSS ran) and the
+    // VFX GI job fired (or never wanted to), so it runs post-DLAA and after VFX GI - the VFX delta still
+    // reads the unexposed scene against the DLSS picture. In place on the armed light target (D.color),
+    // before the tonemap draw. Gated on D.ended, not D.bloom: with dlaa_effects_after the scene can end at
+    // the effects point without D.bloom ever being set, and gating LEX on D.bloom made it toggle
+    // frame-to-frame while fx_steady built/broke at startup (B6 whole-frame EV flashes). On the bloom
+    // path D.bloom is set before DLSS returns, so ordering is unchanged.
     // Default off (vk_overhaul_want_local_exposure); if no later pass qualifies this frame it simply never runs.
-    if (D.armed && D.ended && D.bloom && !D.lexp_done && vk_overhaul_want_local_exposure()) {
+    if (D.armed && D.ended && !D.lexp_done && vk_overhaul_want_local_exposure()) {
         D.lexp_done = 1;
         *j = (VkExecJob){.kind = VK_JOB_LOCAL_EXPOSURE};
         return 1;

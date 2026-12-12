@@ -2918,9 +2918,12 @@ static const float *pcss_params(void) {
             // the integers the user actually moved.)
             static int last_pct = -1;
             static float last_mxr = -1, last_srch = -1;
-            if (pct && (pct != last_pct || mxr != last_mxr || srch != last_srch))
+            if (!pct) {
+                last_pct = -1; last_mxr = -1; last_srch = -1;   // INSERT-off zeroing: next enable logs once
+            } else if (pct != last_pct || mxr != last_mxr || srch != last_srch) {
                 rt_log("vk: soft shadows (PCSS) at %d%% (depth factor %g, maxR %.1f tex, search %.1f tex)", pct, p[0], p[2] * 960.0f, p[3] * 960.0f);
-            last_pct = pct; last_mxr = mxr; last_srch = srch;
+                last_pct = pct; last_mxr = mxr; last_srch = srch;
+            }
         }
     }
     return p;
