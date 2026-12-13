@@ -417,6 +417,9 @@ extern "C" void vk_dlssg_destroy_swapchain(VkDevice dev, VkSwapchainKHR sc) {
         sl::ViewportHandle vp(0);
         G.slFreeResources(sl::kFeatureDLSS_G, vp);
     }
+    G.last_mode = -1;
+    G.present_cnt = 0;
+    __atomic_store_n(&G.presented_mult, 1, __ATOMIC_RELAXED);
     if (G.sl_inited && G.p_vkDestroySwapchainKHR) G.p_vkDestroySwapchainKHR(dev, sc, NULL);
     else vkDestroySwapchainKHR(dev, sc, NULL);
 }
