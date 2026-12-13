@@ -201,7 +201,7 @@ void main() {
     // where both centre and 3x3 neighbours have solid hits, recover at full cur_conf
     // immediately instead of leaving a 12-frame dark silhouette hole (0.45 -> 1.0).
     // Isolated/noisy distant spikes (low mean_conf or c_raw.a) still fade in from 0.45.
-    bool solid_disoccl = !hit_is_char && (mean_conf > 0.55hf) && (c_raw.a > 0.55);
+    bool solid_disoccl = !hit_is_char && (z_w < 35.0 || (mean_conf > 0.45hf && c_raw.a > 0.45));
     float16_t out_conf = solid_disoccl ? cur_conf : (cur_conf * (hit_is_char ? 0.75hf : 0.45hf));
     if (h_is_static && !hit_is_char && !prev_was_char) {  // signed (char) history never blends into static hits
         // Character hits never blend history: reprojected history is Link's
