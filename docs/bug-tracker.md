@@ -122,9 +122,18 @@ appears overly blurry. Architectural difference: at sub-native DLSS
 **Status:** water cutoff **RESOLVED** (`7df6f54` — NVN physical pool aliasing of `gbuf3` rows `y=0..511` before the sub-native scaling pass fixed by snapshotting `gbuf3`/`gbuf0`/`lin_depth` during `vk_overhaul_exec` when `scene.width < out_w`; user-confirmed working down to DLSS Ultra Performance). Sub-native blur fix landed (stacking `vk_overhaul_lod_bias()` in `sampler_for()` key alongside `dlss_bias`) — **verify** in-game.
 
 ### B8 — Sword-over-water ghosting persists on 0.5.2
-User confirmed sword-over-water ghosting still reproduces on the refreshed 0.5.2
-build despite earlier Phase 15 fixes (`5d42fde`).
-**Status:** open — queued after B7.
+User confirmed sword/Link fast-movement ghosting over water reflections (jumping,
+unsheathing/swinging sword, independent of camera motion) still reproduced on
+0.5.2. Root cause: when a fast-moving character/sword reflection vacated a water
+pixel, `overhaul_water_apply.comp` gated its dilation on `abs(meta_x) < 0.05`
+(skipping whenever a cliff/tree reflection was behind Link) and had no signal
+for pixels vacated >2 px/frame, so `dlss_mask` stayed 0 and DLSS/DLAA blended
+its stale internal history over zero-MV water. Fix: `overhaul_water_resolve.comp`
+now encodes a 1-frame `just_vacated` flag (`2.0 + conf`) in `water_hist_out.a`
+whenever `prev_was_char && !hit_is_char` (checked at both reprojected `puv` and
+screen-space `px`), and `overhaul_water_apply.comp` sets `refl_reactive = 0.95`
+on active char hits, `just_vacated` pixels, and an unconditional 3x3 dilation.
+**Status:** verify — test jumping & unsheathing/swinging sword over water.
 
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
 Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`

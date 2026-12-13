@@ -150,15 +150,21 @@ void main() {
         }
     }
 
+    float h_same_a = hist_ok ? texelFetch(water_hist_in, px, 0).a : 0.0;
+    bool prev_was_char = (have_hist && h.a < -0.005) || (h_same_a < -0.005);
+    float h_conf = (h.a >= 1.5) ? clamp(h.a - 2.0, 0.0, 1.0) : abs(h.a);
+    bool h_is_static = have_hist && (h.a > 0.025) && (h_conf > 0.025);
+
     // Miss persistence path: keep reprojected reflection and decay smoothly (~1.2s visible persistence)
     if (!has_cur || cur_conf <= 0.05hf) {
-        if (have_hist && h.a < -0.025) {
-            // Character reflection history: Link moved off this pixel.
-            // Camera-only reprojection cannot track him - kill now.
-            imageStore(water_hist_out, px, vec4(0.0));
+        if (prev_was_char) {
+            // Character reflection history: Link/sword moved off this pixel.
+            // Kill persistence immediately and encode 2.0 (+0 conf) so water_apply
+            // flushes DLSS/DLAA's internal history on this vacated pixel for 1 frame.
+            imageStore(water_hist_out, px, vec4(0.0, 0.0, 0.0, 2.0));
             return;
         }
-        if (have_hist && h.a > 0.025) {
+        if (h_is_static) {
             // Mover validation (Link reflection ghosting fix): the virtual point
             // was computed with last frame's hit distance. If current depth at
             // the reprojected texel is significantly farther than hist_z, the
@@ -176,7 +182,7 @@ void main() {
                 float cur_z = lin_to_z(texelFetch(lin_depth, clamp(hpx, ivec2(0), full_max), 0).x);
                 if (cur_z > hist_z * 1.25 + 0.5) decay = 0.0;
             }
-            float decay_conf = clamp(h.a * decay, 0.0, 1.0);
+            float decay_conf = clamp(h_conf * decay, 0.0, 1.0);
             if (decay_conf > 0.025) {
                 imageStore(water_hist_out, px, vec4(max(h.rgb, vec3(0.0)), decay_conf));
             } else {
@@ -191,7 +197,7 @@ void main() {
     // Hit stability & smooth fade-in path
     f16vec3 out_r = cur_r;
     float16_t out_conf = cur_conf * (hit_is_char ? 0.75hf : 0.45hf);
-    if (have_hist && !hit_is_char && h.a > 0.0) {  // signed (char) history never blends into static hits
+    if (h_is_static && !hit_is_char && !prev_was_char) {  // signed (char) history never blends into static hits
         // Character hits never blend history: reprojected history is Link's
         // reflection at previous positions (camera-only prev_vp cannot track
         // him), which ghosts his reflection while he moves. Static hits keep
@@ -201,23 +207,26 @@ void main() {
         f16vec3 hi = m1 + sigma * 1.50hf;
         hr = clamp(hr, lo, hi);
         out_r = mix(hr, cur_r, 0.10hf);
-        out_conf = mix(float16_t(abs(h.a)), cur_conf, 0.22hf);
+        out_conf = mix(float16_t(h_conf), cur_conf, 0.22hf);
     }
 
     // Asymmetric rate limit: conf may fall instantly but rises at most
     // +0.25/frame over history. One-frame sky/conf spikes at distance
     // (far lake flicker) cannot flash through; sustained hits ramp in ~4f.
-    if (have_hist && !hit_is_char && h.a > 0.0) {  // signed (char) history never blends into static hits
-        float prev_conf = abs(h.a);
+    if (h_is_static && !hit_is_char && !prev_was_char) {  // signed (char) history never blends into static hits
+        float prev_conf = h_conf;
         float oc = clamp(float(out_conf), 0.0, 1.0);
         if (oc > prev_conf + 0.25) oc = prev_conf + 0.25;
         out_conf = float16_t(oc);
     }
 
-    // Char-ness encoded in alpha sign (apply takes abs): lets the miss path
-    // kill character-reflection persistence immediately instead of decaying
-    // a stale reflection at Link's previous position.
-    float signed_conf = hit_is_char ? -clamp(float(out_conf), 0.0, 1.0)
-                                    : clamp(float(out_conf), 0.0, 1.0);
-    imageStore(water_hist_out, px, vec4(max(vec3(from_reinhard16(out_r)), vec3(0.0)), signed_conf));
+    // 3-state alpha encoding for water_apply (zero-loop, 1-frame vacated flush):
+    //   < 0    : active character/sword reflection (-conf)
+    //   [0, 1] : normal static reflection (+conf)
+    //   >= 2.0 : just vacated by a character/sword this frame (2.0 + conf)
+    float out_c_clamped = clamp(float(out_conf), 0.0, 1.0);
+    float out_a = hit_is_char   ? -out_c_clamped
+                : prev_was_char ? (2.0 + out_c_clamped)
+                                : out_c_clamped;
+    imageStore(water_hist_out, px, vec4(max(vec3(from_reinhard16(out_r)), vec3(0.0)), out_a));
 }

@@ -67,14 +67,16 @@ void main() {
     }
 
     vec4 wr = texelFetch(water_ssr_in, px, 0);
-    float w_conf = clamp(abs(wr.a), 0.0, 1.0);  // resolve encodes char hits as negative alpha
+    bool just_vacated = (wr.a >= 1.5);
+    bool wr_is_char = (wr.a < -0.005);
+    float w_conf = just_vacated ? clamp(wr.a - 2.0, 0.0, 1.0) : clamp(abs(wr.a), 0.0, 1.0);
     if (w_conf < 0.05) {
         const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         vec3 acc_rgb = vec3(0.0);
         float wsum = 0.0;
         for (int i = 0; i < 4; i++) {
             vec4 nwr = texelFetch(water_ssr_in, clamp(px + offs[i], ivec2(0), full_max), 0);
-            float na = clamp(abs(nwr.a), 0.0, 1.0);
+            float na = (nwr.a >= 1.5) ? clamp(nwr.a - 2.0, 0.0, 1.0) : clamp(abs(nwr.a), 0.0, 1.0);
             if (na > 0.05) {
                 acc_rgb += nwr.rgb * na;
                 wsum += na;
@@ -120,21 +122,22 @@ void main() {
         float refl_reactive = 0.0;
         {
             float meta_x = texelFetch(water_meta_in, px, 0).x;
-            bool hit_is_char = (meta_x < -0.01);
-            if (!hit_is_char && abs(meta_x) < 0.05) {
-                // 5x5 dilation: thin held-item reflections (sword class 160) move
-                // >1px/frame when swinging; texels just vacated need mask coverage
-                // or DLAA (camera-only MVs on water) ghosts the reflection fringe.
-                for (int dy = -2; dy <= 2 && !hit_is_char; dy++) {
-                    for (int dx = -2; dx <= 2; dx++) {
-                        if (texelFetch(water_meta_in, clamp(px + ivec2(dx, dy), ivec2(0), full_max), 0).x < -0.01) { hit_is_char = true; break; }
+            bool hit_is_char = (meta_x < -0.01) || wr_is_char || just_vacated;
+            if (!hit_is_char) {
+                // Unconditional 3x3 dilation (even over static cliff/tree reflections):
+                // covers 1-px character/sword edges; fast >1px/frame swings/jumps are
+                // handled by just_vacated from water_resolve regardless of speed.
+                for (int dy = -1; dy <= 1 && !hit_is_char; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        if (texelFetch(water_meta_in, clamp(px + ivec2(dx, dy), ivec2(0), full_max), 0).x < -0.01) {
+                            hit_is_char = true;
+                            break;
+                        }
                     }
                 }
             }
-            // No blend_w gate: reflection edges have tiny blend_w but are exactly
-            // where DLAA (camera-only MVs on water) ghosts a moving reflection.
-            // Masking them costs only AA on 1-2 px reflection fringes.
-            if (hit_is_char) refl_reactive = 0.9;
+            if (hit_is_char) refl_reactive = 0.95;
         }
         float reactive = max(refl_reactive, foam_mask * 0.90);
         if (reactive > 0.05) {
