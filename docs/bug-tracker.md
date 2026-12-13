@@ -119,7 +119,7 @@ yellow (`|z_scene - z_opaque| <= 0.008` and `!is_gbuf_water`), whereas Native
 appears overly blurry. Architectural difference: at sub-native DLSS
 (`D.color.width < o[0]`), `vk_overhaul_water_exec` runs at the scaling pass
 (after bloom/VFX/LEX) rather than at `bloom_start`.
-**Status:** water cutoff **RESOLVED** (`7df6f54` — NVN physical pool aliasing of `gbuf3` rows `y=0..511` before the sub-native scaling pass fixed by snapshotting `gbuf3`/`gbuf0`/`lin_depth` during `vk_overhaul_exec` when `scene.width < out_w`; user-confirmed working down to DLSS Ultra Performance). Sub-native blur fix landed (stacking `vk_overhaul_lod_bias()` in `sampler_for()` key alongside `dlss_bias`) — **verify** in-game.
+**Status:** **RESOLVED** (2026-12-13) — water cutoff fixed (`7df6f54`: NVN physical pool aliasing of `gbuf3` rows `y=0..511` before the sub-native scaling pass prevented by snapshotting `gbuf3`/`gbuf0`/`lin_depth` during `vk_overhaul_exec` when `scene.width < out_w`; user-confirmed working down to DLSS Ultra Performance) and sub-native blur fixed (`78ff61d`: stacking `vk_overhaul_lod_bias()` in `sampler_for()` key alongside `dlss_bias`; user-confirmed).
 
 ### B8 — Sword-over-water ghosting persists on 0.5.2
 User confirmed sword/Link fast-movement ghosting over water reflections (jumping,
@@ -139,7 +139,7 @@ when `!have_hist`) and a 35% leftover DLSS trail (`dlaa_mv.comp` `char_bias =
 0.65`). Fixed by recovering solid disoccluded hits (`mean_conf > 0.55 &&
 c_raw.a > 0.55`) at full `cur_conf` immediately and boosting `prev_m > 0.05`
 water pixels to `0.95` in `dlss_mask`.
-**Status:** verify — test jumping & unsheathing/swinging sword over water.
+**Status:** **semi-fixed** (`398b96c`, `ba66f47`, `f2ad793`) — vastly reduced and no longer distracting; a very slight residual halo can still appear during fast jumps/swings over water.
 
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
 Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`
