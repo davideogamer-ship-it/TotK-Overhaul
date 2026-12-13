@@ -1857,22 +1857,6 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         O.prev_water_vp_valid = 0;
     }
 
-    if (cfg.debug_view == 15) {
-        static uint32_t d15_w = 0, d15_h = 0;
-        if (w != d15_w || h != d15_h) {
-            d15_w = w; d15_h = h;
-            rt_log("vk_overhaul: dbg15 water color=%ux%u depth=%ux%u lin=%ux%u g3=%ux%u g0=%ux%u frame=%ux%u proj=(%.3f,%.3f,%.1f,%.3f) meta_w=0x%x snap=(%d,%d,%d)",
-                   color->width, color->height,
-                   depth->width, depth->height,
-                   O.frame_depth_img ? O.frame_depth_img->width : 0u, O.frame_depth_img ? O.frame_depth_img->height : 0u,
-                   O.frame_gbuf3_img ? O.frame_gbuf3_img->width : 0u, O.frame_gbuf3_img ? O.frame_gbuf3_img->height : 0u,
-                   O.frame_gbuf0_img ? O.frame_gbuf0_img->width : 0u, O.frame_gbuf0_img ? O.frame_gbuf0_img->height : 0u,
-                   O.frame_w, O.frame_h,
-                   wu->proj_info[0], wu->proj_info[1], wu->proj_info[2], wu->proj_info[3],
-                   wu->meta[3], use_lin_snap, use_g0_snap, use_g3_snap);
-        }
-    }
-
     VkCommandBuffer cb = ex->cb;
     if (O.qpool2 && O.q2_w_primed) {
         uint64_t ts[3] = {0, 0, 0};
