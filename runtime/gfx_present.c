@@ -673,11 +673,32 @@ static int build_swapchain(void) {
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
-    g_sc_n = MAX_IMAGES;
-    vk_dlssg_get_swapchain_images(c->device, g_sc, &g_sc_n, g_sc_img);
+    uint32_t sc_n = 0;
+    VkResult ir = vk_dlssg_get_swapchain_images(c->device, g_sc, &sc_n, NULL);
+    if (ir != VK_SUCCESS || sc_n == 0) {
+        rt_log("gfx: vkGetSwapchainImagesKHR(count) failed (res=%d n=%u)", (int)ir, sc_n);
+        destroy_swapchain_locked(c);
+        vk_queue_unlock();
+        return 0;
+    }
+    if (sc_n > MAX_IMAGES) sc_n = MAX_IMAGES;
+    memset(g_sc_img, 0, sizeof g_sc_img);
+    g_sc_n = sc_n;
+    ir = vk_dlssg_get_swapchain_images(c->device, g_sc, &g_sc_n, g_sc_img);
+    if (ir != VK_SUCCESS && ir != VK_INCOMPLETE) {
+        rt_log("gfx: vkGetSwapchainImagesKHR(images) failed (res=%d n=%u)", (int)ir, g_sc_n);
+        destroy_swapchain_locked(c);
+        vk_queue_unlock();
+        return 0;
+    }
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
+        if (!g_sc_img[i]) {
+            rt_log("gfx: swapchain image %u/%u is NULL", i, g_sc_n);
+            g_sc_view[i] = VK_NULL_HANDLE;
+            continue;
+        }
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
