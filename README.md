@@ -7,6 +7,19 @@
 >
 > The game is built from your files on your machine, so the result contains the game. It is for your own use. Do not share it.
 
+## Graphics Overhaul (this fork)
+
+This fork adds a clean-room Vulkan compute graphics overhaul that runs after the game's lighting composite in linear HDR space. Shaders and runtime code here were developed with AI assistance. **Only source is distributed** — no game files, no recompiled game code, no prebuilt binaries; build against your own legally obtained copy (see *Building from source* below and [docs/building.md](docs/building.md)).
+
+- **Lighting & GI:** Visibility-Bitmask XeGTAO + SSIL colored bounce, world-space spatial-hash GI cache (off-screen and multi-bounce colored GI), stochastic screen-space reflections with a Hi-Z DDA water SSR chain (temporal persistence, physical accuracy fixes)
+- **Shadows (Tier 2):** unified sun-visibility buffer, soft screen-space contact shadows, game-derived PCSS with tunable penumbra radius/search, 3D-correct volumetric sun shafts, VFX midpoint occlusion
+- **Atmosphere & polish:** volumetric fog/shafts, wet-surface and skin polish, VFX point-light GI, bokeh depth of field, optional local exposure, HDR10 tonemapping (RenoDX-derived colour reconstruction)
+- **Upscaling & frame generation:** DLSS/DLAA, FSR 3.1 / FSR 4 / FXAA, FSR 3 Frame Generation, native 2× DLSS-G via NVIDIA Streamline (opt-in: `frame_gen = dlssg`, needs `sl.interposer.dll` beside the exe), NVIDIA Reflex
+- **UI:** `F1` → Overhaul tab (per-effect toggles and sliders, BALANCED/ULTRA/PERFORMANCE presets, auto-preset performance ladder), `INSERT` live A/B, 17 debug views
+- **Performance baseline:** RTX 4070 @ 2560×1440 (HDR10 + DLAA); the frame is game-GPU-bound, and the auto-preset ladder holds the overhaul's own GPU budget
+
+Feature development is frozen (2026-12-11): the project is in bug-fix / stability / performance mode. Living list of known issues: [docs/bug-tracker.md](docs/bug-tracker.md).
+
 ## Status
 
 Early development. The game is playable on Windows and Linux; visual bugs and crashes are still expected.
