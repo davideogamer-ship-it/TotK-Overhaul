@@ -97,11 +97,11 @@ Requirements: Windows 10 or later, an x86-64 CPU with SSE4.2 (AVX2/FMA machines 
 
 1. Download `TotK-Setup-<version>-windows.zip` from [Releases](../../releases/latest) and unpack it.
 2. Start `TotK-Setup.exe`. If SmartScreen warns about an unsigned app, choose *More info*, then *Run anyway*.
-3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once. With
+3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once, and also builds the graphics overhaul (`totk-overhaul.exe`) into the install folder. With
    an NVIDIA RTX GPU it also downloads NVIDIA DLSS, unless you untick *Download NVIDIA DLSS*; turn DLSS on in the
    menu (F1). With *Download AMD FSR 4* ticked (the default with an AMD GPU) it downloads AMD's FSR SDK libraries;
    in the menu, pick *AMD FSR 4* as the *3D scene upscaler*.
-4. Play `totk.exe` from the install folder.
+4. Play `totk-overhaul.exe` from the install folder for the graphics overhaul, or `totk.exe` for the base game.
 
 ### Linux
 

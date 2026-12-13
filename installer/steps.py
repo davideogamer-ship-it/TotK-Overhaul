@@ -1982,6 +1982,32 @@ class Fsr(Step):
 
 # ---- 9. clean up
 
+class Overhaul(Step):
+    """Builds totk-overhaul.exe (the graphics-overhaul runtime linked against the lifted game) into the install
+    folder, next to the base game's totk.exe. Additive: the base build is untouched. Windows-only; a failed
+    overhaul build warns and is retried on the next run, and the game runs without it."""
+
+    id = 'overhaul'
+
+    def key(self, ctx):
+        return fingerprint('overhaul-1', ctx.keys['kit'], ctx.keys['compile'])
+
+    def current(self, ctx, record):
+        if record.get('failed'):
+            return False
+        return (ctx.dest / 'totk-overhaul.exe').is_file()
+
+    def run(self, ctx):
+        if os.name != 'nt':
+            return {'skipped': 'not_windows'}
+        code, log = run_tool(ctx, self.id, ctx.layout.tools / 'build_overhaul.py',
+                             ['--install', ctx.dest, '--out', ctx.dest / 'totk-overhaul.exe'])
+        if code != 0:
+            ctx.reporter.log(f'overhaul: build failed (exit {code}, log {log}); the base game is unaffected')
+            return {'failed': True}
+        return {'installed': True}
+
+
 class Cleanup(Step):
     id = 'cleanup'
     always = True
@@ -2062,5 +2088,5 @@ def romfs_problem(romfs, expected):
 
 
 def all_steps():
-    return [Check(), Kit(), Fonts(), Extract(), Lift(), Compile(), Prepare(), PcPrompts(), Shapes(), Dlss(), Fsr(),
+    return [Check(), Kit(), Fonts(), Extract(), Lift(), Compile(), Prepare(), PcPrompts(), Shapes(), Overhaul(), Dlss(), Fsr(),
             Cleanup()]

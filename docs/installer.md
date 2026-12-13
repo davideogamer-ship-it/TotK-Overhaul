@@ -24,7 +24,7 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
 
 ```
 <install folder>/
-  totk.exe, SDL3.dll, libopus-0.dll, totk_xlate.exe
+  totk.exe, totk-overhaul.exe, SDL3.dll, libopus-0.dll, totk_xlate.exe
   nvngx_dlss.dll                 NVIDIA DLSS, downloaded by the setup's DLSS step when the player keeps it ticked
   amd_fidelityfx_*_vk.dll        AMD FSR 4 (loader and upscaler), downloaded by the setup's FSR step likewise
   totk.ini                       language; the other keys as commented defaults (totk.ini.example)
@@ -342,3 +342,7 @@ repository's root; the copy in the repository alone does nothing.
 - Re-warm the driver cache on start after a move, GPU or driver change.
 - Per-monitor DPI in the setup window: Tk 9 has none, so a display whose scale differs from the primary one still gets
   the window stretched.
+
+## Graphics overhaul step (this fork)
+
+After `shapes`, the `overhaul` step runs `tools/build_overhaul.py --install <install folder> --out <install folder>/totk-overhaul.exe`, linking the overhaul runtime against the lifted game objects the earlier steps produced. Windows-only (skipped elsewhere), additive (the base `totk.exe` build is untouched) and failure-tolerant: a failed overhaul build warns in the log and is retried on the next run, while the game runs without it. Play `totk-overhaul.exe` for the graphics overhaul, or `totk.exe` for the base game.

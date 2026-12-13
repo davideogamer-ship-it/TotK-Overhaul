@@ -24,6 +24,19 @@ WORK_GEN = TOTK_INSTALL / "build-cache" / "work" / "gen"
 PGO_PROF = KIT / "data" / "pgo-v143.profdata"
 
 
+def configure(install) -> None:
+    """Point the build at an install folder (the installer passes the chosen install dir).
+    The defaults stay the dev machine's F:\\Games\\TOTK, so the dev workflow is unchanged."""
+    global TOTK_INSTALL, KIT, LLVM_BIN, NINJA, WORK_BUILD, WORK_GEN, PGO_PROF
+    TOTK_INSTALL = Path(install)
+    KIT = TOTK_INSTALL / "build-kit"
+    LLVM_BIN = KIT / "llvm" / "bin"
+    NINJA = KIT / "bin" / "ninja.exe"
+    WORK_BUILD = TOTK_INSTALL / "build-cache" / "work" / "build"
+    WORK_GEN = TOTK_INSTALL / "build-cache" / "work" / "gen"
+    PGO_PROF = KIT / "data" / "pgo-v143.profdata"
+
+
 def p(path: Path) -> str:
     return path.as_posix().replace(":", "$:").replace(" ", "$ ")
 
@@ -207,6 +220,14 @@ def check_overhaul_bindings() -> None:
 
 
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Isolated fast-relink build driver for TotK-Overhaul.")
+    ap.add_argument("--install", default=str(TOTK_INSTALL),
+                    help=r"install folder holding build-kit/ and build-cache/ (default: the dev machine's F:\Games\TOTK)")
+    ap.add_argument("--out", default=None,
+                    help="also copy the linked exe here (e.g. the install folder's totk-overhaul.exe)")
+    args = ap.parse_args()
+    configure(args.install)
     t0 = time.perf_counter()
     ensure_overhaul_shaders()
     check_overhaul_bindings()
@@ -217,6 +238,15 @@ def main() -> int:
         exe = BUILD_DIR / "totk-overhaul.exe"
         size_mb = exe.stat().st_size / (1024 * 1024)
         print(f"build_overhaul: OK in {dt:.2f}s -> {exe} ({size_mb:.1f} MiB)")
+        if args.out:
+            import shutil as _sh2
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                _sh2.copyfile(exe, out)
+                print(f"build_overhaul: installed -> {out}")
+            except OSError as e:
+                print(f"build_overhaul: WARNING could not copy to {out}: {e}")
         # Deploy to run/ so the exe the user launches is never silently stale
         # (a Dec-10 run/ exe once masked a whole shadow feature set). Refuses
         # while the game is running (file locked) instead of corrupting it.
