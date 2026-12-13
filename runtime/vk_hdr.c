@@ -33,6 +33,7 @@
 #include "hdr_ui_spv.h"
 #include "host.h"
 #include "nvn_api.h"
+#include "vk_dlssg.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -392,7 +393,7 @@ static int img_ensure(VkCtx *c, Img *m, uint32_t w, uint32_t h, VkFormat fmt, Vk
     if (m->img && m->w == w && m->h == h) return 1;
     if (m->img) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_dlssg_device_wait_idle(c->device);
         vk_queue_unlock();
         img_free(c, m);
     }
@@ -530,6 +531,25 @@ VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat f
     return H.out.img;
 }
 
+int vk_hdr_encode_to(VkCommandBuffer cb, VkImageView src_view, VkImageView dst_view, uint32_t w, uint32_t h, int decode_srgb) {
+    if (!H.ok || !src_view || !dst_view || !w || !h) return 0;
+    Nits n = nits();
+    VkDescriptorImageInfo ii = {H.sampler, src_view, VK_IMAGE_LAYOUT_GENERAL},
+                          oi = {VK_NULL_HANDLE, dst_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wds[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &oi}};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, H.enc);
+    rec_push(H.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, H.enc_layout, 0, 2, wds);
+    struct { int32_t offset[2], size[2]; float p[4]; } pc = {{0, 0}, {(int32_t)w, (int32_t)h},
+                                                            {n.ui, n.peak, decode_srgb ? 1.0f : 0.0f, 0.0f}};
+    vkCmdPushConstants(cb, H.enc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+    return 1;
+}
+
 // The in-game menu's target: an RGBA8 image of the swapchain's size in COLOR_ATTACHMENT_OPTIMAL (its old content
 // dropped); the caller renders the menu into the view with a clear to 0.
 VkImageView vk_hdr_ui_target(VkCommandBuffer cb, uint32_t w, uint32_t h) {
@@ -548,7 +568,7 @@ static int ui_pipeline(VkCtx *c, VkFormat fmt) {
     if (H.ui && H.ui_fmt == fmt) return 1;
     if (H.ui) {   // another swapchain format: earlier presents may still use the old pipeline
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_dlssg_device_wait_idle(c->device);
         vk_queue_unlock();
         vkDestroyPipeline(c->device, H.ui, NULL);
         H.ui = VK_NULL_HANDLE;

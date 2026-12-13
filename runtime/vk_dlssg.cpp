@@ -98,12 +98,13 @@ static struct {
     uint32_t last_w, last_h;
 
     // Persistent HUD-less copy image (kept in VK_IMAGE_LAYOUT_GENERAL)
-    VkImage hl_img;
-    VmaAllocation hl_mem;
-    VkImageView hl_view;
+    VkImage hl_img, hl_tmp;
+    VmaAllocation hl_mem, hl_tmp_mem;
+    VkImageView hl_view, hl_tmp_view;
     VkFormat hl_fmt;
     uint32_t hl_w, hl_h;
     int hl_inited;
+    int hl_logged;
 
     // Persistent Depth & MotionVectors copy images (VMA-owned, never aliased/freed by NVN pools)
     VkImage dp_img, mv_img;
@@ -172,23 +173,26 @@ static sl::float4x4 to_sl_mat_transposed(const double m[16]) {
 static void destroy_hudless(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
-    if (G.hl_view) { vkDestroyImageView(c->device, G.hl_view, NULL); G.hl_view = VK_NULL_HANDLE; }
-    if (G.hl_img)  { vmaDestroyImage(c->vma, G.hl_img, G.hl_mem); G.hl_img = VK_NULL_HANDLE; G.hl_mem = NULL; }
+    if (G.hl_view)     { vkDestroyImageView(c->device, G.hl_view, NULL); G.hl_view = VK_NULL_HANDLE; }
+    if (G.hl_img)      { vmaDestroyImage(c->vma, G.hl_img, G.hl_mem); G.hl_img = VK_NULL_HANDLE; G.hl_mem = NULL; }
+    if (G.hl_tmp_view) { vkDestroyImageView(c->device, G.hl_tmp_view, NULL); G.hl_tmp_view = VK_NULL_HANDLE; }
+    if (G.hl_tmp)      { vmaDestroyImage(c->vma, G.hl_tmp, G.hl_tmp_mem); G.hl_tmp = VK_NULL_HANDLE; G.hl_tmp_mem = NULL; }
     G.hl_w = G.hl_h = 0;
     G.hl_fmt = VK_FORMAT_UNDEFINED;
     G.hl_inited = 0;
 }
 
-static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
-    if (G.hl_img && G.hl_w == w && G.hl_h == h && G.hl_fmt == fmt) return 1;
+static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt, int need_tmp) {
+    if (G.hl_img && G.hl_w == w && G.hl_h == h && G.hl_fmt == fmt && (!need_tmp || G.hl_tmp)) return 1;
     VkCtx *c = vk_ctx();
     if (!c || !c->vma) return 0;
-    if (G.hl_img) {
+    if (G.hl_img || G.hl_tmp) {
         vk_queue_lock();
         vk_dlssg_device_wait_idle(c->device);
         vk_queue_unlock();
         destroy_hudless();
     }
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_GPU_ONLY};
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -197,13 +201,12 @@ static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
         .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_GPU_ONLY};
     if (vmaCreateImage(c->vma, &ici, &aci, &G.hl_img, &G.hl_mem, NULL) != VK_SUCCESS) {
-        G.hl_img = VK_NULL_HANDLE;
+        destroy_hudless();
         return 0;
     }
     VkImageViewCreateInfo vci = {
@@ -216,6 +219,35 @@ static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
     if (vkCreateImageView(c->device, &vci, NULL, &G.hl_view) != VK_SUCCESS) {
         destroy_hudless();
         return 0;
+    }
+    if (need_tmp) {
+        VkImageCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .extent = {w, h, 1},
+            .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        if (vmaCreateImage(c->vma, &tci, &aci, &G.hl_tmp, &G.hl_tmp_mem, NULL) != VK_SUCCESS) {
+            destroy_hudless();
+            return 0;
+        }
+        VkImageViewCreateInfo tvci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = G.hl_tmp,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        if (vkCreateImageView(c->device, &tvci, NULL, &G.hl_tmp_view) != VK_SUCCESS) {
+            destroy_hudless();
+            return 0;
+        }
     }
     G.hl_w = w; G.hl_h = h; G.hl_fmt = fmt; G.hl_inited = 0;
     return 1;
@@ -793,7 +825,7 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     }
 }
 
-extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat fmt,
+extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkImageView src_view, VkFormat fmt,
                                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
     if (!G.active || !src || !w || !h) return;
     plat_mutex_lock(&G.lk);
@@ -801,31 +833,65 @@ extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat f
     plat_mutex_unlock(&G.lk);
     if (!tok) return;
 
-    // Skip tagging linear-float HUD-less when the swapchain is HDR10 PQ (format mismatch);
-    // keep HUD-less tagging for SDR R8G8B8A8 / B8G8R8A8.
-    if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_R16G16B16A16_SFLOAT) return;
-    VkFormat dst_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-    if (!ensure_hudless(w, h, dst_fmt)) return;
+    int hdr = vk_hdr_active();
+    VkFormat dst_fmt = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+    if (hdr && !src_view) return;
+    if (!ensure_hudless(w, h, dst_fmt, hdr)) return;
 
     if (!G.hl_inited) {
-        VkImageMemoryBarrier2 ib = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = G.hl_img,
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        VkImageMemoryBarrier2 ib[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = G.hl_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = G.hl_tmp,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
         };
-        VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+        VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                .imageMemoryBarrierCount = (hdr && G.hl_tmp) ? 2u : 1u,
+                                .pImageMemoryBarriers = ib};
         vkCmdPipelineBarrier2(cb, &dep);
         G.hl_inited = 1;
     }
 
-    if (fmt == dst_fmt) {
+    if (hdr) {
+        int decode = (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_UNORM);
+        if (!vk_hdr_encode_to(cb, src_view, G.hl_tmp_view, w, h, decode)) return;
+        VkMemoryBarrier2 mb_enc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+        };
+        VkDependencyInfo dep_enc = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_enc};
+        vkCmdPipelineBarrier2(cb, &dep_enc);
+        VkImageBlit bl = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+        };
+        vkCmdBlitImage(cb, G.hl_tmp, VK_IMAGE_LAYOUT_GENERAL, G.hl_img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    } else if (fmt == dst_fmt) {
         VkImageCopy ic = {
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -856,11 +922,15 @@ extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat f
     sl::Resource r_hl(sl::ResourceType::eTex2d, (void *)G.hl_img, nullptr, (void *)G.hl_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_hl.width = w; r_hl.height = h; r_hl.nativeFormat = (uint32_t)dst_fmt;
     r_hl.mipLevels = 1; r_hl.arrayLayers = 1;
-    r_hl.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    r_hl.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
     sl::Extent ext{0, 0, w, h};
     sl::ResourceTag tag(&r_hl, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &ext);
-    G.slSetTagForFrame(*tok, vp, &tag, 1, (sl::CommandBuffer *)cb);
+    sl::Result hr = G.slSetTagForFrame(*tok, vp, &tag, 1, (sl::CommandBuffer *)cb);
+    if (!G.hl_logged) {
+        G.hl_logged = 1;
+        rt_log("dlssg: tag_hudless %ux%u fmt=%d hdr=%d res=%d", w, h, (int)dst_fmt, hdr, (int)hr);
+    }
 }
 
 #else
@@ -892,5 +962,5 @@ extern "C" void vk_dlssg_frame_begin(void) {}
 extern "C" void vk_dlssg_reflex_sleep(void) {}
 extern "C" void vk_dlssg_reflex_marker(int marker) { (void)marker; }
 extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb, VkImage depth_img, VkImageView depth_view, VkFormat depth_fmt, VkImage mv_img, VkImageView mv_view, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, float jx, float jy, int reset, const float *cam_rows, int depth_inverted) { (void)cb;(void)depth_img;(void)depth_view;(void)depth_fmt;(void)mv_img;(void)mv_view;(void)w;(void)h;(void)ow;(void)oh;(void)jx;(void)jy;(void)reset;(void)cam_rows;(void)depth_inverted; }
-extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat fmt, uint32_t level, uint32_t layer, uint32_t w, uint32_t h) { (void)cb;(void)src;(void)fmt;(void)level;(void)layer;(void)w;(void)h; }
+extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkImageView src_view, VkFormat fmt, uint32_t level, uint32_t layer, uint32_t w, uint32_t h) { (void)cb;(void)src;(void)src_view;(void)fmt;(void)level;(void)layer;(void)w;(void)h; }
 #endif

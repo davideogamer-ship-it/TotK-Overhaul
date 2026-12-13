@@ -48,7 +48,7 @@ void vk_dlssg_tag_scene(VkCommandBuffer cb,
                         VkImage mv_img, VkImageView mv_view,
                         uint32_t w, uint32_t h, uint32_t ow, uint32_t oh,
                         float jx, float jy, int reset, const float *cam_rows, int depth_inverted);
-void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat fmt,
+void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkImageView src_view, VkFormat fmt,
                           uint32_t level, uint32_t layer, uint32_t w, uint32_t h);
 
 #ifdef __cplusplus

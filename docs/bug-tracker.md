@@ -174,6 +174,11 @@ confirm the wash is authored fog, not over-injection.
 - **V7 — DLSS mode switching:** DLAA↔Quality live switch — histories clear,
   no NaN poisoning, sun-vis tolerance at odd resolutions.
 
+### B9 — 60-second load-in transient shadow / black-artifact pop-in
+**Report (2026-12-13):** During the first ~60 seconds after loading into the world, brief (1–2 frame) pop-in shadows or black artifacts appear on screen.
+- **Gates:** Persists with Frame Generation OFF (independent of DLSS-G / FSR FG). Disappears when Overhaul is toggled OFF (`INSERT`). Becomes much subtler (but still slightly present) when PCSS, Contact Shadows, XeGTAO, and SSSR are toggled off individually.
+- **Status:** **open** — deferred for later investigation (possible interaction with first-60s GPL pipeline compilation + Overhaul passes / `SunVis` / `LocalExp`).
+
 ## Fixed (history)
 
 - **F1 (audit)** — `dep_mid` src masks lacked reader accesses (WAR hazard vs

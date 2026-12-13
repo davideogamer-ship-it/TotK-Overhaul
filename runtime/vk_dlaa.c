@@ -2069,7 +2069,11 @@ static int hud_rule(const VkExec *ex, int prepared, const VkExecTarget *lit, VkE
 static void hud_copy(VkExec *ex, const VkExecTarget *p) {
     vk_exec_barrier(ex);   // what drew the picture is done
     if (vk_dlssg_running()) {
-        vk_dlssg_tag_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height);
+        VkImageView sv = p->img ? vk_exec_target_view(p->img, p->format, VK_IMAGE_VIEW_TYPE_2D,
+                                                      VK_IMAGE_ASPECT_COLOR_BIT, p->level, p->base_layer, 1, 0)
+                                : VK_NULL_HANDLE;
+        vk_dlssg_tag_hudless(ex->cb, p->image, sv, p->format, p->level, p->base_layer, p->width, p->height);
+        vk_exec_draw_new_cb(ex);
     } else {
         vk_fg_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height, D.fg_hdr);
     }
