@@ -253,8 +253,19 @@ def tcltk_files():
     msi = src / (name + '.msi')
     (src / name).rename(msi)
     shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True, exist_ok=True)  # must exist: GetShortPathNameW needs it for the 8.3 form
     # Administrative image: copies the MSI's files to TARGETDIR, installs nothing and shows no window.
-    run(['msiexec', '/a', msi, '/qn', f'TARGETDIR={dest}'])
+    # msiexec re-parses its own command line and splits property values on spaces, so hand it
+    # 8.3 short paths (this repo lives under a folder with a space: "Upscale programs").
+    import ctypes
+
+    def short(p):
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, 260) and ' ' not in buf.value:
+            return buf.value
+        return str(p)
+
+    run(['msiexec', '/a', short(msi), '/qn', f'TARGETDIR={short(dest)}'])
     if not (dest / 'DLLs' / '_tkinter.pyd').is_file():
         sys.exit(f'{dest}: no _tkinter.pyd after msiexec /a')
     return dest
