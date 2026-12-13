@@ -13,6 +13,7 @@ extern "C" {
 int  vk_dlssg_wanted(void);
 int  vk_dlssg_active(void);
 int  vk_dlssg_running(void);
+int  vk_dlssg_presented_mult(void);
 void vk_dlssg_menu(int open);
 
 int  vk_dlssg_init_pre_instance(void);

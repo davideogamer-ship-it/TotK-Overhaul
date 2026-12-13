@@ -296,7 +296,7 @@ extern "C" VkFgEngine vk_fg_engine(void) {
         static char said[16];
         if (strncmp(said, s, sizeof said - 1)) {
             snprintf(said, sizeof said, "%s", s);
-            if (n == VK_FG_OFF && strcmp(s, "off")) rt_log("fg: frame_gen = %s is not off or fsr3: off", s);
+            if (n == VK_FG_OFF && strcmp(s, "off") && strcmp(s, "dlssg")) rt_log("fg: frame_gen = %s is not off or fsr3: off", s);
             else if (seen) rt_log("fg: frame_gen = %s", s);
         }
         e = n;

@@ -571,7 +571,8 @@ static void flip_one(void) {
     if (c && !generated) latency_note(c, pid ? pid : frame_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
-    __atomic_add_fetch(&g_shown, 1, __ATOMIC_RELAXED);
+    int dlssg_mult = (!generated && vk_dlssg_running()) ? vk_dlssg_presented_mult() : 1;
+    __atomic_add_fetch(&g_shown, dlssg_mult > 1 ? dlssg_mult : 1, __ATOMIC_RELAXED);
 }
 
 uint64_t gfx_presents_shown(void) { return (uint64_t)__atomic_load_n(&g_shown, __ATOMIC_RELAXED); }

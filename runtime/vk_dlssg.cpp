@@ -82,7 +82,11 @@ static struct {
     uint32_t frame_idx;
     int last_mode;   // -1 unset, 0 off, 1 on
     uint32_t last_status;
+    uint32_t last_presented;
     int status_logged;
+    volatile int presented_mult;
+    int reflex_on;
+    uint32_t present_cnt;
 
     // Previous frame view-projection (column-vector row-major 4x4) for clipToPrevClip
     double prev_vp[16];
@@ -205,11 +209,8 @@ static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
 }
 
 extern "C" int vk_dlssg_wanted(void) {
-    if (G.wanted < 0) {
-        const char *v = cfg_value("TOTK_FRAME_GEN");
-        G.wanted = (v && !strcmp(v, "dlssg")) ? 1 : 0;
-    }
-    return G.wanted;
+    const char *v = cfg_value("TOTK_FRAME_GEN");
+    return (v && !strcmp(v, "dlssg")) ? 1 : 0;
 }
 
 extern "C" int vk_dlssg_active(void) { return G.active; }
@@ -221,12 +222,18 @@ extern "C" int vk_dlssg_running(void) {
     return !__atomic_load_n(&G.menu, __ATOMIC_RELAXED);
 }
 
+extern "C" int vk_dlssg_presented_mult(void) {
+    int m = __atomic_load_n(&G.presented_mult, __ATOMIC_RELAXED);
+    return m > 1 ? m : 1;
+}
+
 extern "C" void vk_dlssg_menu(int open) {
     __atomic_store_n(&G.menu, open, __ATOMIC_RELAXED);
 }
 
 extern "C" int vk_dlssg_init_pre_instance(void) {
-    if (!vk_dlssg_wanted() || G.sl_loaded) return G.sl_inited;
+    const char *no_sl = cfg_get("TOTK_NO_STREAMLINE");
+    if ((no_sl && !strcmp(no_sl, "1")) || G.sl_loaded) return G.sl_inited;
     G.sl_loaded = 1;
 
     wchar_t wdir[PLAT_PATH_MAX];
@@ -339,17 +346,9 @@ extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) {
         return;
     }
 
-    if (G.slReflexSetOptions && r_rf == sl::Result::eOk) {
-        const char *rm = cfg_value("TOTK_REFLEX");
-        sl::ReflexOptions ro{};
-        ro.mode = (rm && !strcmp(rm, "boost")) ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
-        sl::Result rr = G.slReflexSetOptions(ro);
-        rt_log("dlssg: Streamline Reflex -> %s (res=%d)",
-               ro.mode == sl::ReflexMode::eLowLatencyWithBoost ? "LowLatency+Boost" : "LowLatency", (int)rr);
-    }
-
+    G.reflex_on = 0;
     G.active = 1;
-    rt_log("dlssg: native 2x DLSS-G active (Reflex=%d)", (int)(r_rf == sl::Result::eOk));
+    rt_log("dlssg: native 2x DLSS-G ready (Reflex=%d, live toggle enabled)", (int)(r_rf == sl::Result::eOk));
 }
 
 extern "C" void vk_dlssg_shutdown(void) {
@@ -425,7 +424,58 @@ extern "C" VkResult vk_dlssg_acquire_next_image(VkDevice dev, VkSwapchainKHR sc,
                                                       : vkAcquireNextImageKHR(dev, sc, timeout, sem, fence, idx);
 }
 extern "C" VkResult vk_dlssg_queue_present(VkQueue q, const VkPresentInfoKHR *pi) {
-    return (G.sl_inited && G.p_vkQueuePresentKHR) ? G.p_vkQueuePresentKHR(q, pi) : vkQueuePresentKHR(q, pi);
+    if (!(G.sl_inited && G.p_vkQueuePresentKHR)) return vkQueuePresentKHR(q, pi);
+
+    if (G.active) {
+        int want_on = vk_dlssg_running();
+        if (want_on != G.last_mode) {
+            if (G.slReflexSetOptions && want_on != G.reflex_on) {
+                sl::ReflexOptions ro{};
+                ro.mode = want_on ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eOff;
+                G.slReflexSetOptions(ro);
+                G.reflex_on = want_on;
+            }
+            sl::ViewportHandle vp(0);
+            sl::DLSSGOptions opt{};
+            opt.mode = want_on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+            opt.numFramesToGenerate = 1;
+            opt.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            sl::Result sr = G.slDLSSGSetOptions(vp, opt);
+            G.last_mode = want_on;
+            G.present_cnt = 0;
+            if (!want_on) __atomic_store_n(&G.presented_mult, 1, __ATOMIC_RELAXED);
+            rt_log("dlssg: mode=%s (res=%d)", want_on ? "ON (2x)" : "OFF", (int)sr);
+        }
+    }
+
+    VkResult r = G.p_vkQueuePresentKHR(q, pi);
+
+    if (G.active && G.last_mode == 1 && G.slDLSSGGetState) {
+        uint32_t pc = ++G.present_cnt;
+        if (pc == 1 || pc == 5 || pc == 30 || (pc % 120) == 0) {
+            sl::ViewportHandle vp(0);
+            sl::DLSSGOptions opt{};
+            opt.mode = sl::DLSSGMode::eOn;
+            opt.numFramesToGenerate = 1;
+            opt.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            sl::DLSSGState st{};
+            G.slDLSSGGetState(vp, st, &opt);
+            int mult = (st.numFramesActuallyPresented >= 2) ? (int)st.numFramesActuallyPresented : 1;
+            __atomic_store_n(&G.presented_mult, mult, __ATOMIC_RELAXED);
+            if (!G.status_logged || pc == 5 || (uint32_t)st.status != G.last_status ||
+                st.numFramesActuallyPresented != G.last_presented) {
+                G.status_logged = 1;
+                G.last_status = (uint32_t)st.status;
+                G.last_presented = st.numFramesActuallyPresented;
+                rt_log("dlssg: state status=0x%x presented=%u maxGen=%u vram=%.1f MiB",
+                       (unsigned)st.status, st.numFramesActuallyPresented,
+                       st.numFramesToGenerateMax, (double)st.estimatedVRAMUsageInBytes / (1024.0 * 1024.0));
+            }
+        }
+    }
+    return r;
 }
 extern "C" VkResult vk_dlssg_queue_submit(VkQueue q, uint32_t count, const VkSubmitInfo *si, VkFence fence) {
     return (G.sl_inited && G.p_vkQueueSubmit) ? G.p_vkQueueSubmit(q, count, si, fence) : vkQueueSubmit(q, count, si, fence);
@@ -442,26 +492,6 @@ extern "C" void vk_dlssg_frame_begin(void) {
     sl::FrameToken *tok = NULL;
     if (G.slGetNewFrameToken(tok, &idx) == sl::Result::eOk && tok) {
         G.cur_token = tok;
-    }
-    int want_on = vk_dlssg_running();
-    if (want_on != G.last_mode) {
-        sl::ViewportHandle vp(0);
-        sl::DLSSGOptions opt{};
-        opt.mode = want_on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-        opt.numFramesToGenerate = 1;
-        opt.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-        opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
-        sl::Result r = G.slDLSSGSetOptions(vp, opt);
-        G.last_mode = want_on;
-        sl::DLSSGState st{};
-        G.slDLSSGGetState(vp, st, &opt);
-        if (!G.status_logged || (uint32_t)st.status != G.last_status) {
-            G.status_logged = 1;
-            G.last_status = (uint32_t)st.status;
-            rt_log("dlssg: mode=%s res=%d status=0x%x maxGen=%u vram=%.1f MiB",
-                   want_on ? "ON (2x)" : "OFF", (int)r, (unsigned)st.status,
-                   st.numFramesToGenerateMax, (double)st.estimatedVRAMUsageInBytes / (1024.0 * 1024.0));
-        }
     }
     plat_mutex_unlock(&G.lk);
 }
@@ -538,6 +568,7 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     c.prevClipToClip = to_sl_mat_transposed(prev_to_clip);
     c.jitterOffset = sl::float2(jx, jy);
     c.mvecScale = sl::float2(w ? (1.0f / (float)w) : 1.0f, h ? (1.0f / (float)h) : 1.0f);
+    c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
     c.cameraPos = sl::float3(px, py, pz);
     c.cameraRight = sl::float3(rx, ry, rz);
     c.cameraUp = sl::float3(ux, uy, uz);
@@ -583,9 +614,10 @@ extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat f
     plat_mutex_unlock(&G.lk);
     if (!tok) return;
 
-    VkFormat dst_fmt = (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_R16G16B16A16_SFLOAT)
-                           ? VK_FORMAT_R16G16B16A16_SFLOAT
-                           : VK_FORMAT_R8G8B8A8_UNORM;
+    // Skip tagging linear-float HUD-less when the swapchain is HDR10 PQ (format mismatch);
+    // keep HUD-less tagging for SDR R8G8B8A8 / B8G8R8A8.
+    if (fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_R16G16B16A16_SFLOAT) return;
+    VkFormat dst_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     if (!ensure_hudless(w, h, dst_fmt)) return;
 
     if (!G.hl_inited) {
@@ -648,6 +680,7 @@ extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat f
 extern "C" int vk_dlssg_wanted(void) { return 0; }
 extern "C" int vk_dlssg_active(void) { return 0; }
 extern "C" int vk_dlssg_running(void) { return 0; }
+extern "C" int vk_dlssg_presented_mult(void) { return 1; }
 extern "C" void vk_dlssg_menu(int open) { (void)open; }
 extern "C" int vk_dlssg_init_pre_instance(void) { return 0; }
 extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) { (void)phys; (void)dev; }

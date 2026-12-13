@@ -49,6 +49,7 @@
 #include "vk_exec.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "vk_dlssg.h"
 #include "vk_fg.h"
 
 #define WEAK __attribute__((weak))
@@ -69,7 +70,9 @@ static void wait_until(uint64_t at) {
 
 // ---- Frame generation's presents (present thread only)
 static volatile int32_t fg_live;   // the last frame went out with a generated picture before it (gfx_frame_gen_live)
-int gfx_frame_gen_live(void) { return __atomic_load_n(&fg_live, __ATOMIC_RELAXED); }
+int gfx_frame_gen_live(void) {
+    return __atomic_load_n(&fg_live, __ATOMIC_RELAXED) || (vk_dlssg_presented_mult() > 1);
+}
 
 // Present intervals in the world while frame generation is on, logged every FS_EVERY presents and over the run: all of them, from
 // a generated picture to the game's frame after it, and from the game's frame to the next generated picture.

@@ -907,7 +907,7 @@ static void tab_game(float scale) {
     row_fps_limit();
     static const char *const fg_vals[] = {"off", "fsr3", "dlssg"};
     const char *fg_names[] = {menu_text(UI_MENU_FRAME_GEN_OFF), menu_text(UI_MENU_FRAME_GEN_FSR3),
-                              "NVIDIA DLSS (2x, Restart)"};
+                              "NVIDIA DLSS (2x)"};
     opt_choice_list("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, fg_vals, fg_names, 3, UI_MENU_FRAME_GEN_DESC);
     opt_toggle("TOTK_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
     row_game_lang();
