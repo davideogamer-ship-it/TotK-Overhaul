@@ -33,6 +33,7 @@
 // present encodes to PQ as it does the game's. vk_fg_wanted keeps frame generation off with HDR output until this path
 // has been tested on an HDR display.
 #include "vk_fg.h"
+#include "vk_dlssg.h"
 #include "vk_fsr3.h"
 
 #include <malloc.h>
@@ -351,7 +352,7 @@ extern "C" void vk_fg_init(void) {
 
 extern "C" int vk_fg_active(void) { return g.live && vk_fg_engine() != VK_FG_OFF; }
 
-extern "C" void vk_fg_menu(int open) { __atomic_store_n(&g.menu, open, __ATOMIC_RELAXED); }
+extern "C" void vk_fg_menu(int open) { __atomic_store_n(&g.menu, open, __ATOMIC_RELAXED); vk_dlssg_menu(open); }
 
 extern "C" int vk_fg_wanted(void) {
     if (vk_fg_engine() != VK_FG_FSR3) return 0;

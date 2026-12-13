@@ -28,6 +28,7 @@
 #include "platform/platform.h"
 #include "ui/menu.h"
 #include "vk.h"
+#include "vk_dlssg.h"
 #include "vk_fg.h"
 
 #define FRAMES 2
@@ -432,6 +433,7 @@ void vk_reflex_present_frame(uint64_t id) {
 }
 
 void vk_reflex_marker(int marker, uint64_t pid) {
+    if (vk_dlssg_active()) { vk_dlssg_reflex_marker(marker); return; }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || !pid) return;
     plat_rmutex_lock(&g_pl);
@@ -447,6 +449,7 @@ void vk_reflex_marker(int marker, uint64_t pid) {
 }
 
 void vk_reflex_sleep(void) {
+    if (vk_dlssg_active()) { vk_dlssg_reflex_sleep(); return; }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
     uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
@@ -562,7 +565,7 @@ static void flip_one(void) {
                            .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &idx};
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
+    VkResult r = vk_dlssg_queue_present(c->gfx_queue, &pi);
     vk_queue_unlock();
     if (with_id) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
     if (c && !generated) latency_note(c, pid ? pid : frame_pid);
@@ -599,7 +602,7 @@ static void destroy_swapchain_locked(VkCtx *c) {
         g_sc_img[i] = VK_NULL_HANDLE;
     }
     g_sc_n = 0;
-    if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+    if (g_sc) vk_dlssg_destroy_swapchain(c->device, g_sc);
     g_sc = VK_NULL_HANDLE;
     __atomic_store_n(&g_present_got, "", __ATOMIC_RELEASE);
 }
@@ -652,7 +655,7 @@ static int build_swapchain(void) {
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &replacement);
+    VkResult r = vk_dlssg_create_swapchain(c->device, &ci, &replacement);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         // old was retired by this call. Drop it and retry with oldSwapchain = NULL at the next present, rather
@@ -671,7 +674,7 @@ static int build_swapchain(void) {
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
     g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    vk_dlssg_get_swapchain_images(c->device, g_sc, &g_sc_n, g_sc_img);
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
@@ -932,11 +935,11 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
     }
     __atomic_store_n(&g_src[slot].busy, 0, __ATOMIC_RELEASE);
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = vk_dlssg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = vk_dlssg_acquire_next_image(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
@@ -1079,7 +1082,7 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
-    r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    r = vk_dlssg_queue_submit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
         __atomic_store_n(&g_src[slot].img, (uint64_t)(uintptr_t)src, __ATOMIC_RELAXED);
@@ -1196,7 +1199,7 @@ void gfx_window_release_vk(void) {
             g_sc_view[i] = VK_NULL_HANDLE;
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+        if (g_sc) vk_dlssg_destroy_swapchain(c->device, g_sc);
         if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface

@@ -17,6 +17,7 @@
 #include "host.h"
 #include "memx.h"
 #include "vk.h"
+#include "vk_dlssg.h"
 #include "platform/platform.h"
 
 #define RING_WORDS (1u << 21)   // 16 MiB: a part of a submission is ~1-2 MiB of packets in the town
@@ -337,7 +338,7 @@ typedef struct {
 VkResult rec_submit(const VkSubmitInfo2 *si) {
     if (!sub_pending) {
         vk_queue_lock();
-        VkResult r = vkQueueSubmit2(vk_ctx()->gfx_queue, 1, si, VK_NULL_HANDLE);
+        VkResult r = vk_dlssg_queue_submit2(vk_ctx()->gfx_queue, 1, si, VK_NULL_HANDLE);
         vk_queue_unlock();
         return r;
     }
@@ -379,7 +380,7 @@ static void submit_run(const A_Submit *a) {
                         .pCommandBufferInfos = a->cbi, .signalSemaphoreInfoCount = a->nsig,
                         .pSignalSemaphoreInfos = a->nsig ? a->sig : NULL};
     vk_queue_lock();
-    VkResult r = vkQueueSubmit2(vk_ctx()->gfx_queue, 1, &si, VK_NULL_HANDLE);
+    VkResult r = vk_dlssg_queue_submit2(vk_ctx()->gfx_queue, 1, &si, VK_NULL_HANDLE);
     vk_queue_unlock();
     r_sub_res = r;
     if (r != VK_SUCCESS && __atomic_load_n(&r_sub_err, __ATOMIC_RELAXED) == VK_SUCCESS)

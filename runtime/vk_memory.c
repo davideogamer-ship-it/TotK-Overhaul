@@ -20,6 +20,7 @@
 #include "nvn_api.h"
 #include "nvn_pool_index.h"
 #include "vk.h"
+#include "vk_dlssg.h"
 #include "vk_exec.h"
 #include "wb_merge_spv.h"
 #include "platform/platform.h"
@@ -4393,7 +4394,7 @@ uint64_t vk_upload_flush(int wait) {
         vkEndCommandBuffer(open_b.cb);
         VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &open_b.cb};
         vk_queue_lock();
-        VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
+        VkResult r = vk_dlssg_queue_submit(c->gfx_queue, 1, &si, open_b.fence);
         vk_queue_unlock();
         if (r != VK_SUCCESS) {
             vk_device_fault_report(r);

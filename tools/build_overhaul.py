@@ -95,6 +95,7 @@ def emit_ninja() -> Path:
 
     includes = [
         RUNTIME,
+        RUNTIME / "third_party" / "streamline" / "include",
         WORK_GEN,
         WORK_BUILD,
         KIT / "runtime" / "deps" / "include",

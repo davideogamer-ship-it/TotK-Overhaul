@@ -10,6 +10,7 @@
 #include "host.h"
 #include "memx.h"
 #include "vk.h"
+#include "vk_dlssg.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_fg.h"
@@ -155,7 +156,8 @@ static int create_instance(void) {
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
     rdoc_init();
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
+    vk_dlssg_init_pre_instance();
+    VkResult r = vk_dlssg_create_instance(&ci, &g_vk.instance);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
     g_vk.validation = validate;
     if (validate || ab_want) {
@@ -475,14 +477,16 @@ static int create_device(void) {
                                           .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
         nqi = 2;
     }
+    if (vk_dlssg_wanted()) g_vk.has_nv_reflex = 0;   // Streamline sl.reflex owns Reflex when DLSS-G is selected
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    VkResult r = vk_dlssg_create_device(g_vk.phys, &di, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
-    vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
-    if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
+    vk_dlssg_get_device_queue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
+    if (g_vk.xfer_family != g_vk.gfx_family) vk_dlssg_get_device_queue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
+    vk_dlssg_post_device(g_vk.phys, g_vk.device);
 
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -521,6 +525,7 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_fg_release();
+    if (g_vk.device) vk_dlssg_shutdown();
     if (g_vk.device) fsr3_release();
     if (g_vk.device) vk_ffx_release();
     if (g_vk.device) vk_astc_release();
@@ -530,13 +535,13 @@ static void destroy_all(void) {
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
     vk_headroom_stop();
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
-    if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);
+    if (g_vk.device) vk_dlssg_destroy_device(g_vk.device);
     if (g_vk.messenger) {
         PFN_vkDestroyDebugUtilsMessengerEXT f =
             (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(g_vk.instance, "vkDestroyDebugUtilsMessengerEXT");
         if (f) f(g_vk.instance, g_vk.messenger, NULL);
     }
-    if (g_vk.instance) vkDestroyInstance(g_vk.instance, NULL);
+    if (g_vk.instance) vk_dlssg_destroy_instance(g_vk.instance);
     g_errors_total += g_vk.validation_errors;
     memset(&g_vk, 0, sizeof g_vk);
 }

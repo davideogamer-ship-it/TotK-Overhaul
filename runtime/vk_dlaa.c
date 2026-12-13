@@ -33,6 +33,7 @@
 #include "vk_fg.h"
 #include "vk_fsr3.h"
 #include "vk_overhaul.h"
+#include "vk_dlssg.h"
 #include "vk_rec.h"
 #include "dlaa_mv_spv.h"
 
@@ -1509,12 +1510,19 @@ static int fg_depth_ok(const VkExecTarget *z, uint32_t w, uint32_t h) {
 // The motion image is fg_motion's but for the per-object pass, which the upscaler always has: render pixels without
 // the jitter. The depth is the jittered one; the SDK's blobs read depth and motion at the same render pixel and never
 // use the jitter (FFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS, tools/ffx_shaders.py).
-static void fg_prepare(VkExec *ex, const struct Size *e, const VkExecTarget *z, const VkFgScene *cam, float jx,
-                       float jy, int reset) {
+static void fg_prepare(VkExec *ex, const struct Size *e, const VkExecTarget *z, VkImageView zv, const VkFgScene *cam,
+                       const float *cam_rows, float jx, float jy, int reset) {
     if (!fg_depth_ok(z, e->w, e->h)) return;
     uint64_t c0 = kern_now_ns();
     unsigned o[2], sc[2];
     res_sizes(o, sc);
+    if (vk_dlssg_running()) {
+        vk_dlssg_tag_scene(ex->cb, z->image, zv, z->format, e->mv, e->mv_view,
+                           e->w, e->h, o[0], o[1], jx, jy, reset, cam_rows, cam->inverted);
+        D.fg_mv_ok = 1;
+        ex->recorded += 2;
+        return;
+    }
     VkFgScene s = *cam;
     s.depth = z->image, s.mv = e->mv, s.w = e->w, s.h = e->h, s.ow = o[0], s.oh = o[1];
     s.jx = jx, s.jy = jy, s.reset = reset;
@@ -1573,7 +1581,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only
-    if (D.fg) fg_prepare(ex, e, z, &cam, jx, jy, D.reset || cut || !rows);
+    if (D.fg) fg_prepare(ex, e, z, zv, &cam, rows, jx, jy, D.reset || cut || !rows);
     int timed = T.on > 0 && T.used[T.slot];   // mv_pass began this frame's slot
     if (timed) times_mark(cb, T_DL0);
     uint64_t c0 = timed ? kern_now_ns() : 0;
@@ -1986,7 +1994,13 @@ static void fg_motion(VkExec *ex) {
     vk_fg_mark(cb, FG_T_MV1);
     vk_overhaul_water_exec(ex, t, z, zv, VK_NULL_HANDLE, D.cam_addr, 0.0f, 0.0f);
     s.reset = !have || cut;
-    D.fg_mv_ok = vk_fg_prepare(cb, &s);
+    if (vk_dlssg_running()) {
+        vk_dlssg_tag_scene(cb, z->image, zv, z->format, e->mv, e->mv_view,
+                           w, h, o[0], o[1], 0.0f, 0.0f, s.reset, cam, s.inverted);
+        D.fg_mv_ok = 1;
+    } else {
+        D.fg_mv_ok = vk_fg_prepare(cb, &s);
+    }
     ex->recorded += 6;
     vk_exec_draw_new_cb(ex);   // the passes bound pipelines and descriptors of their own: the next draw binds everything again
     vk_fg_cpu(kern_now_ns() - c0);
@@ -2052,7 +2066,11 @@ static int hud_rule(const VkExec *ex, int prepared, const VkExecTarget *lit, VkE
 
 static void hud_copy(VkExec *ex, const VkExecTarget *p) {
     vk_exec_barrier(ex);   // what drew the picture is done
-    vk_fg_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height, D.fg_hdr);
+    if (vk_dlssg_running()) {
+        vk_dlssg_tag_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height);
+    } else {
+        vk_fg_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height, D.fg_hdr);
+    }
     ex->recorded += 4;
 }
 
@@ -2076,6 +2094,7 @@ int vk_dlaa_hud_plan(const VkExec *ex, VkExecJob *j) {
 }
 
 void vk_dlaa_sub_end(VkExec *ex) {
+    if (vk_dlssg_running()) return;   // Streamline DLSS-G generates inside vkQueuePresentKHR
     if (!D.fin || D.gen) return;
     D.gen = 1;
     uint64_t c0 = kern_now_ns();
@@ -2201,7 +2220,8 @@ void vk_dlaa_frame(void) {
     int ready = e == UPSCALER_FSR3 || (e == UPSCALER_FSR4 ? vk_ffx_available() : N.available);
     int on = ready && vk_upscaler_on();
     vk_fg_frame();
-    int fg = vk_fg_wanted();
+    vk_dlssg_frame_begin();
+    int fg = vk_fg_wanted() || vk_dlssg_running();
     D.bloom = D.hud = D.hud_wait = D.fin = D.fin_scan = D.gen = D.fg_mv_ok = 0;
     if (on != D.on || fg != D.fg) {
         if (on != D.on)
