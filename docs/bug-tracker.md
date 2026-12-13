@@ -35,12 +35,14 @@ but the GI-cache sparse-cell mechanism may still bite in other scenes.
 **Status:** resolved. Regression watch: any water flicker report → check
 Hi-Z snapshot provenance first.
 
-### B4 — PCSS 0019 cost at high `pcss_search`
+### B4 — PCSS 0019 cost at high `pcss_search` — CLOSED (won't verify)
 Search-16/disc-8 rebuilt translator; user-reported Main-ms rise with the
-original disc-12 build. **Status:** verify — F1 Main ms at Ultra, search 6
-(default) vs 10. If >+0.3ms over stock, consider cascade-selective density
-(SPIR-V branch on layer — layer is a per-fragment runtime value, so this
-needs a translator branch, not a loop bound).
+original disc-12 build. **Status:** CLOSED 2026-12-12 by maintainer decision —
+considered irrelevant: the shipping/default operating point is search 6, and
+the search-10 cost delta is not a concern. The cascade-selective density idea
+(SPIR-V branch on layer — per-fragment runtime value, needs a translator
+branch, not a loop bound) is shelved; revisit only if a future report shows
+Main-ms rises at default settings.
 
 ### B6 — Startup tonemapping / local-exposure colour flashes — RESOLVED (user report 2026-12-11, confirmed fixed 2026-12-12)
 **Report (verbatim):** "when i enter the game the screen seems to change
@@ -98,15 +100,16 @@ image otherwise unchanged, stable). Full evidence chain + fix rationale in
 ADR-002 Phase 16. Regression watch: if whole-frame EV flashes recur, check
 LEX arming cadence first, then HDR swap count, then DLSS recreations.
 
-### B5 — Toggle/INSERT interactions (recently reworked, needs soak)
+### B5 — Toggle/INSERT interactions (recently reworked) — RESOLVED
 INSERT now zeroes/restores PCSS+contact live; tab toggles write base keys
-directly. **Status:** verify matrix — INSERT off/on × tab toggle off/on ×
-apply-mode staged/immediate. Known-good path documented in overhaul_tab.cpp.
-Static trace found a mirror-sync hazard: Screen-tab writes canonical keys
-while the Overhaul tab edited cached mirrors, so a later struct commit could
-overwrite a Screen change. Fixed by refreshing mirrors before drawing,
-guarded so effective zeroes (feature off / INSERT off) do not erase stored
-slider values. Still needs the in-game matrix soak.
+directly. **Status:** RESOLVED 2026-12-12 — the verification matrix
+(INSERT off/on × tab toggle off/on × apply-mode staged/immediate) was soaked
+in-game and passed (user-confirmed). Known-good path documented in
+overhaul_tab.cpp. Static trace had found a mirror-sync hazard: Screen-tab
+writes canonical keys while the Overhaul tab edited cached mirrors, so a
+later struct commit could overwrite a Screen change. Fixed by refreshing
+mirrors before drawing, guarded so effective zeroes (feature off / INSERT off)
+do not erase stored slider values.
 
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
 Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`
