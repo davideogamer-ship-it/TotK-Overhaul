@@ -2906,10 +2906,6 @@ static VkSampler make_sampler(VkCtx *c, const samp_par *d) {
     if (tiled && !d->cmp_mode && si.magFilter == VK_FILTER_LINEAR && si.minFilter == VK_FILTER_LINEAR &&
         (mf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || mf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR)) {
         if (sf.aniso > aniso) aniso = sf.aniso;
-        if (dlss_bias == 0.0f) {
-            float ovh_bias = vk_overhaul_lod_bias();
-            if (ovh_bias != 0.0f) si.mipLodBias = fmaxf(-lim, fminf(lim, si.mipLodBias + ovh_bias));
-        }
     }
     if (aniso > 1) {
         si.anisotropyEnable = VK_TRUE;
@@ -2976,6 +2972,13 @@ static int dlss_biased(const samp_par *k) {
     return !k->cmp_mode && k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR && (rep_s || rep_t);
 }
 
+static int ovh_biased(const samp_par *k) {
+    int rep_s = k->ws == NVN_WRAP_MODE_REPEAT || k->ws == NVN_WRAP_MODE_MIRRORED_REPEAT;
+    int rep_t = k->wt == NVN_WRAP_MODE_REPEAT || k->wt == NVN_WRAP_MODE_MIRRORED_REPEAT;
+    return !k->cmp_mode && rep_s && rep_t && k->magf == NVN_MAG_FILTER_LINEAR &&
+           (k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
+}
+
 void vk_sampler_dlss_bias(float b) {
     lock();
     if (b != dlss_bias) {
@@ -2992,7 +2995,9 @@ static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
     samp_par k;
     memset(&k, 0, sizeof k);
     k = *s;
-    if (dlss_bias != 0 && dlss_biased(&k)) k.lod_bias += dlss_bias;   // part of the key: samplers live until shutdown
+    if (dlss_bias != 0.0f && dlss_biased(&k)) k.lod_bias += dlss_bias;   // part of the key: samplers live until shutdown
+    float ovh_b = vk_overhaul_lod_bias();
+    if (ovh_b != 0.0f && ovh_biased(&k)) k.lod_bias += ovh_b;
     VkSampler v = (VkSampler)nvn_hm_get(&samplers, &k);
     if (!v) {
         v = make_sampler(c, &k);

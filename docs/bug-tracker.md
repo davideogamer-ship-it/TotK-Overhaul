@@ -119,7 +119,7 @@ yellow (`|z_scene - z_opaque| <= 0.008` and `!is_gbuf_water`), whereas Native
 appears overly blurry. Architectural difference: at sub-native DLSS
 (`D.color.width < o[0]`), `vk_overhaul_water_exec` runs at the scaling pass
 (after bloom/VFX/LEX) rather than at `bloom_start`.
-**Status:** open — investigating `y=512` cutoff first with Debug 15 diagnostic.
+**Status:** water cutoff **RESOLVED** (`7df6f54` — NVN physical pool aliasing of `gbuf3` rows `y=0..511` before the sub-native scaling pass fixed by snapshotting `gbuf3`/`gbuf0`/`lin_depth` during `vk_overhaul_exec` when `scene.width < out_w`; user-confirmed working down to DLSS Ultra Performance). Sub-native blur fix landed (stacking `vk_overhaul_lod_bias()` in `sampler_for()` key alongside `dlss_bias`) — **verify** in-game.
 
 ### B8 — Sword-over-water ghosting persists on 0.5.2
 User confirmed sword-over-water ghosting still reproduces on the refreshed 0.5.2
