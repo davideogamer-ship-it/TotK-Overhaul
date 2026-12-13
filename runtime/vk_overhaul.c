@@ -11,6 +11,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "vk_dlssg.h"
 #include "overhaul_composite_spv.h"
 #include "overhaul_dof_spv.h"
 #include "overhaul_gi_cache_spv.h"
@@ -689,7 +690,9 @@ static void destroy_target(VkDevice dev, OvhTarget *t) {
 static int ensure_target_fmt(VkCtx *c, OvhTarget *t, uint32_t w, uint32_t h, VkFormat fmt, const char *label) {
     if (t->img && t->w == w && t->h == h && t->fmt == fmt) return 1;
     if (t->img) {
-        vkDeviceWaitIdle(c->device);
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);
+        vk_queue_unlock();
         destroy_target(c->device, t);
     }
     VkImageCreateInfo ici = {
@@ -847,7 +850,9 @@ static int ensure_hiz(VkCtx *c, OvhHiZ *h, uint32_t full_w, uint32_t full_h) {
     if (h0 < 16u) h0 = 16u;
     if (h->img && h->w == w0 && h->h == h0) return 1;
     if (h->img) {
-        vkDeviceWaitIdle(c->device);
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);
+        vk_queue_unlock();
         destroy_hiz(c->device, h);
     }
     VkImageCreateInfo ici = {

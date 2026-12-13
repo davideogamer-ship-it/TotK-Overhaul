@@ -467,6 +467,11 @@ static void free_size(struct Size *e) {
     vk_defer_view(e->out_view);
     vk_defer_view(e->mv_view);
     if (e->out) vk_defer_image(e->out, e->out_mem);
+    if (e->feat || (vk_dlssg_active() && e->mv)) {
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(vk_ctx()->device);
+        vk_queue_unlock();
+    }
     if (e->mv) vk_defer_image(e->mv, e->mv_mem);
     vk_defer_view(e->mask_view);
     if (e->mask) vk_defer_image(e->mask, e->mask_mem);
@@ -474,12 +479,7 @@ static void free_size(struct Size *e) {
         vk_defer_view(e->chars_view[i]);
         if (e->chars[i]) vk_defer_image(e->chars[i], e->chars_mem[i]);
     }
-    if (e->feat) {
-        vk_queue_lock();
-        vkDeviceWaitIdle(vk_ctx()->device);
-        vk_queue_unlock();
-        N.release(e->feat);
-    }
+    if (e->feat) N.release(e->feat);
     memset(e, 0, sizeof *e);
 }
 
@@ -997,7 +997,9 @@ static int zc_alloc(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     if (D.zc && D.zc_w == w && D.zc_h == h) return 1;
     const VkCtx *c = vk_ctx();
     if (D.zc) {
-        vkDeviceWaitIdle(c->device);   // another scene size: the old copy may still be read
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);   // another scene size: the old copy may still be read
+        vk_queue_unlock();
         vkDestroyImageView(c->device, D.zc_view, NULL);
         vmaDestroyImage(c->vma, D.zc, D.zc_mem);
         D.zc = VK_NULL_HANDLE, D.zc_view = VK_NULL_HANDLE;

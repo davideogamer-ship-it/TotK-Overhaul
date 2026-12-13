@@ -95,6 +95,7 @@ static struct {
     // Previous frame view-projection (column-vector row-major 4x4) for clipToPrevClip
     double prev_vp[16];
     int prev_vp_ok;
+    uint32_t last_w, last_h;
 
     // Persistent HUD-less copy image (kept in VK_IMAGE_LAYOUT_GENERAL)
     VkImage hl_img;
@@ -550,11 +551,18 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
         cur_vp[i] = (double)cam_rows[12 + i];
         cur_p[i]  = (double)cam_rows[28 + i];
     }
+    int size_changed = (G.last_w != w || G.last_h != h);
+    if (size_changed) {
+        G.last_w = w;
+        G.last_h = h;
+        G.prev_vp_ok = 0;
+    }
+
     double clip_to_prev[16], prev_to_clip[16];
     bool ok_p = invert4x4_d(cur_p, inv_p);
     bool ok_vp = invert4x4_d(cur_vp, inv_vp);
     bool ok_prev = false;
-    if (ok_vp && G.prev_vp_ok && !reset) {
+    if (ok_vp && G.prev_vp_ok && !reset && !size_changed) {
         mul4x4_d(G.prev_vp, inv_vp, clip_to_prev);
         ok_prev = invert4x4_d(clip_to_prev, prev_to_clip);
     }
@@ -596,7 +604,7 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     c.depthInverted = depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = (reset || !ok_prev) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.reset = (reset || !ok_prev || size_changed) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.orthographicProjection = sl::Boolean::eFalse;
     c.motionVectorsDilated = sl::Boolean::eFalse;
     c.motionVectorsJittered = sl::Boolean::eFalse;
