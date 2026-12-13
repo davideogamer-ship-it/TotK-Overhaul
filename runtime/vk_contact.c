@@ -207,7 +207,8 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
     }
     if (!C.pending) return 0;
     C.pending = 0;
-    const float *u = (const float *)(uintptr_t)C.c4;
+    const float *u = (const float *)vk_usnap_bytes(C.c4, 0x300);
+    if (!u) u = (const float *)(uintptr_t)C.c4;
     float lx = -u[44 * 4 + 0], ly = -u[44 * 4 + 1], lz = -u[44 * 4 + 2], ll = sqrtf(lx * lx + ly * ly + lz * lz);
     float px = u[7 * 4 + 0], py = u[8 * 4 + 1], zfar = u[14 * 4 + 1];
     if (!(ll > 1e-6f) || !(px > 0) || !(py > 0) || !(zfar > 1)) return 0;

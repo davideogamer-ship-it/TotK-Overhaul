@@ -618,17 +618,17 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     sl::Resource r_depth(sl::ResourceType::eTex2d, (void *)depth_img, nullptr, (void *)depth_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_depth.width = w; r_depth.height = h; r_depth.nativeFormat = (uint32_t)depth_fmt;
     r_depth.mipLevels = 1; r_depth.arrayLayers = 1;
-    r_depth.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    r_depth.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
     sl::Resource r_mv(sl::ResourceType::eTex2d, (void *)mv_img, nullptr, (void *)mv_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_mv.width = w; r_mv.height = h; r_mv.nativeFormat = (uint32_t)VK_FORMAT_R16G16_SFLOAT;
     r_mv.mipLevels = 1; r_mv.arrayLayers = 1;
-    r_mv.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    r_mv.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
     sl::Extent ext{0, 0, w, h};
     sl::ResourceTag tags[2] = {
-        sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
-        sl::ResourceTag(&r_mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext),
+        sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ext),
+        sl::ResourceTag(&r_mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ext),
     };
     sl::Result rt = G.slSetTagForFrame(*tok, vp, tags, 2, (sl::CommandBuffer *)cb);
 
