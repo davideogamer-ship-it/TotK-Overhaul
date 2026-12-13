@@ -116,6 +116,8 @@ To update, run a newer setup on the same folder; saves and settings are kept. Se
 
 ## Credits
 
+This repository is a fork of **[TotK Recomp (`totk-pc-recomp`)](https://github.com/valentderah/totk-pc-recomp)** by **valentderah** and its contributors. The entire base project — the recompilation pipeline, runtime, tools, installer and docs — is theirs, and every part of the graphics overhaul here builds on their work. All credit belongs to the totk-pc-recomp project and its developers.
+
 TotK Recomp builds on the projects below. What was taken from each, with its license, is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 - [LAS Recomp](https://github.com/peiikai/LASRecomp)
