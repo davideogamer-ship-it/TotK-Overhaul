@@ -111,6 +111,21 @@ later struct commit could overwrite a Screen change. Fixed by refreshing
 mirrors before drawing, guarded so effective zeroes (feature off / INSERT off)
 do not erase stored slider values.
 
+### B7 — DLSS Quality (1704x960) horizontal water reflection cutoff at y=512 + sub-native blur
+At `1704x960` (DLSS Quality), water reflections cut off at a straight horizontal
+line at `y = 512` (53.33% of height). Debug 15 shows the missing water band as
+yellow (`|z_scene - z_opaque| <= 0.008` and `!is_gbuf_water`), whereas Native
+`2560x1440` detects water all the way to the far shore. Sub-native DLSS also
+appears overly blurry. Architectural difference: at sub-native DLSS
+(`D.color.width < o[0]`), `vk_overhaul_water_exec` runs at the scaling pass
+(after bloom/VFX/LEX) rather than at `bloom_start`.
+**Status:** open — investigating `y=512` cutoff first with Debug 15 diagnostic.
+
+### B8 — Sword-over-water ghosting persists on 0.5.2
+User confirmed sword-over-water ghosting still reproduces on the refreshed 0.5.2
+build despite earlier Phase 15 fixes (`5d42fde`).
+**Status:** open — queued after B7.
+
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
 Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`
 on every `images.txt` line), HDR light-target maxima sane (pre-overhaul
