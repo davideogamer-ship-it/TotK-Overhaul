@@ -133,6 +133,12 @@ now encodes a 1-frame `just_vacated` flag (`2.0 + conf`) in `water_hist_out.a`
 whenever `prev_was_char && !hit_is_char` (checked at both reprojected `puv` and
 screen-space `px`), and `overhaul_water_apply.comp` sets `refl_reactive = 0.95`
 on active char hits, `just_vacated` pixels, and an unconditional 3x3 dilation.
+Follow-up (screenshot): foreground sword/body disocclusion over water also
+caused a 12-frame dark reflection fade-in hole (`out_conf = cur_conf * 0.45`
+when `!have_hist`) and a 35% leftover DLSS trail (`dlaa_mv.comp` `char_bias =
+0.65`). Fixed by recovering solid disoccluded hits (`mean_conf > 0.55 &&
+c_raw.a > 0.55`) at full `cur_conf` immediately and boosting `prev_m > 0.05`
+water pixels to `0.95` in `dlss_mask`.
 **Status:** verify — test jumping & unsheathing/swinging sword over water.
 
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)

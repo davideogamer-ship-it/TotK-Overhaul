@@ -139,10 +139,14 @@ void main() {
             }
             if (hit_is_char) refl_reactive = 0.95;
         }
+        float prev_m = imageLoad(dlss_mask, px).r;
+        // If dlaa_mv.comp already marked this water pixel (was == 1: Link's foreground
+        // sword/shield/body just uncovered it), boost from char_bias (0.65) to 0.95 so
+        // DLSS/DLAA flushes the previous frame's sword/body color immediately.
+        if (prev_m > 0.05) refl_reactive = max(refl_reactive, 0.95);
         float reactive = max(refl_reactive, foam_mask * 0.90);
-        if (reactive > 0.05) {
-            float prev_m = imageLoad(dlss_mask, px).r;
-            if (reactive > prev_m) imageStore(dlss_mask, px, vec4(reactive, 0.0, 0.0, 0.0));
+        if (reactive > prev_m && reactive > 0.05) {
+            imageStore(dlss_mask, px, vec4(reactive, 0.0, 0.0, 0.0));
         }
     }
 

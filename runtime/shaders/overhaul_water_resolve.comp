@@ -110,11 +110,12 @@ void main() {
     f16vec3 cur_r = f16vec3(0.0hf);
     f16vec3 sigma = f16vec3(0.0hf);
     float16_t cur_conf = 0.0hf;
+    float16_t mean_conf = 0.0hf;
     if (has_cur) {
         float16_t inv_w = 1.0hf / wsum;
         m1 *= inv_w;
         m2 *= inv_w;
-        float16_t mean_conf = conf_sum * inv_w;
+        mean_conf = conf_sum * inv_w;
         sigma = sqrt(max(m2 - m1 * m1, f16vec3(0.0hf)));
         cur_r = (c_raw.a > 0.05) ? to_reinhard16(max(f16vec3(c_raw.rgb), f16vec3(0.0hf))) : m1;
         // Blend centre conf toward the 3x3 mean: a single texel's raw hit
@@ -196,7 +197,12 @@ void main() {
 
     // Hit stability & smooth fade-in path
     f16vec3 out_r = cur_r;
-    float16_t out_conf = cur_conf * (hit_is_char ? 0.75hf : 0.45hf);
+    // On clean disocclusions (e.g. Link's foreground sword/body uncovering water)
+    // where both centre and 3x3 neighbours have solid hits, recover at full cur_conf
+    // immediately instead of leaving a 12-frame dark silhouette hole (0.45 -> 1.0).
+    // Isolated/noisy distant spikes (low mean_conf or c_raw.a) still fade in from 0.45.
+    bool solid_disoccl = !hit_is_char && (mean_conf > 0.55hf) && (c_raw.a > 0.55);
+    float16_t out_conf = solid_disoccl ? cur_conf : (cur_conf * (hit_is_char ? 0.75hf : 0.45hf));
     if (h_is_static && !hit_is_char && !prev_was_char) {  // signed (char) history never blends into static hits
         // Character hits never blend history: reprojected history is Link's
         // reflection at previous positions (camera-only prev_vp cannot track
