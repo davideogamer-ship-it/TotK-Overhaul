@@ -360,12 +360,6 @@ extern "C" int vk_fg_wanted(void) {
     // sync_ahead only moves the game's frame wait; the replay and the presents keep their order, and the replay's
     // next submission waits until the present thread submitted the blit (vk_backend.c submit_sync, vk_present_drain),
     // so out[] and hl[] alternate safely with it on.
-    // HDR output (hdr = 1, read at start) keeps it off for now: the float-picture path below (vk_fg_hudless's hdr,
-    // hdr_range, vk_dlaa.c vk_dlaa_sub_end) awaits a test on an HDR display.
-    if (g.hdr) {
-        if (!g.hdr_said) g.hdr_said = true, rt_log("fg: frame generation off while HDR output (hdr = 1)");
-        return 0;
-    }
     return !__atomic_load_n(&g.menu, __ATOMIC_RELAXED);
 }
 

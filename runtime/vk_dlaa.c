@@ -2201,13 +2201,7 @@ void vk_dlaa_frame(void) {
     int ready = e == UPSCALER_FSR3 || (e == UPSCALER_FSR4 ? vk_ffx_available() : N.available);
     int on = ready && vk_upscaler_on();
     vk_fg_frame();
-    // DLSS beside frame generation is not tried on a GPU yet: off there until it is
-    int dlss = on && !fsr && !D.failed;
-    int fg = dlss ? 0 : vk_fg_wanted();
-    if (dlss && vk_fg_engine() == VK_FG_FSR3) {
-        static int said;
-        if (!said) said = 1, rt_log("fg: frame generation off while DLSS runs");
-    }
+    int fg = vk_fg_wanted();
     D.bloom = D.hud = D.hud_wait = D.fin = D.fin_scan = D.gen = D.fg_mv_ok = 0;
     if (on != D.on || fg != D.fg) {
         if (on != D.on)
