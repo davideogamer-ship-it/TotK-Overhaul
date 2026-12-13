@@ -95,6 +95,7 @@ void vk_overhaul_get_stats(VkOverhaulStats *out);
 // Replay hooks (called from vk_contact.c and vk_dlaa.c).
 void vk_overhaul_log_gbuffer(const VkExec *ex);
 void vk_overhaul_exec(VkExec *ex, const VkExecJob *j);
+int  vk_overhaul_active(void);
 int  vk_overhaul_want_vfx_gi(void);
 int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy);  // 1 if reactive mask was written this frame
 void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v);

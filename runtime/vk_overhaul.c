@@ -404,6 +404,11 @@ int vk_overhaul_want_hook(void) {
     return 1;
 }
 
+int vk_overhaul_active(void) {
+    load_cfg_once();
+    return O.cfg.enabled != 0;
+}
+
 float vk_overhaul_lod_bias(void) {
     load_cfg_once();
     return O.cfg.enabled ? (float)O.cfg.lod_bias_100 * 0.01f : 0.0f;
@@ -1853,7 +1858,9 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         memcpy(O.prev_water_vp, w_vp, sizeof O.prev_water_vp);
         O.prev_water_vp_valid = 1;
     } else {
-        wu->meta[3] &= ~8u;
+        // Preserve base_u's prev_vp and meta[3] & 8u (computed in vk_overhaul_exec from
+        // j->cam_vp) so temporal water reflections still work when vk_usnap is off
+        // (e.g. FXAA / No-AA without upscaler or frame generation).
         O.prev_water_vp_valid = 0;
     }
 

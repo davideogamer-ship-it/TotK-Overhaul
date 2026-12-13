@@ -392,7 +392,7 @@ VkImageView vk_dlaa_swap_view;
 // runs on: on already says the engine is there (vk_dlaa_frame).
 static int dl_active(void) { return !D.failed && D.on; }
 // The scene is followed (its G-buffer, light target, end and camera): for the upscaler, for frame generation, or both.
-static int track(void) { return dl_active() || D.fg; }
+static int track(void) { return dl_active() || D.fg || vk_overhaul_active(); }
 int vk_dlaa_fg_on;               // D.fg for vk_exec_draw.c's per-draw test (vk_dlaa_hud)
 
 int vk_upscaler_running(void) {
@@ -1569,7 +1569,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     // miss under sync-ahead), water reactive writes are the only mask NGX
     // gets - gating on `masked` left those frames with no mask at all and
     // DLAA ghosted reflections/sword for a frame or more.
-    masked |= vk_overhaul_water_exec(ex, t, z, zv, e->mask_view, D.cam_addr, jx, jy);
+    masked |= vk_overhaul_water_exec(ex, t, z, zv, D.fsr ? VK_NULL_HANDLE : e->mask_view, D.cam_addr, jx, jy);
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only
@@ -1884,7 +1884,7 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         c->samples <= 1 && !c->is3d && scene_large(c)) {
         int first = !D.armed;
         D.color = D.lit = *c, D.depth = *z, D.armed = 1, D.nodepth = VK_NULL_HANDLE;
-        if (!first) return 0;   // with frame generation alone too, for the motion depth
+        if (!first || (!dl_active() && !D.fg)) return 0;   // with frame generation alone too, for the motion depth
         *j = (VkExecJob){.kind = VK_JOB_DLSS_MASK, .scene = *c};   // the lit scene, before the transparents (reactive mask)
         return 1;
     }
@@ -1984,11 +1984,25 @@ static void fg_motion(VkExec *ex) {
         full_barrier(cb);
     }
     vk_fg_mark(cb, FG_T_MV1);
+    vk_overhaul_water_exec(ex, t, z, zv, VK_NULL_HANDLE, D.cam_addr, 0.0f, 0.0f);
     s.reset = !have || cut;
     D.fg_mv_ok = vk_fg_prepare(cb, &s);
     ex->recorded += 6;
     vk_exec_draw_new_cb(ex);   // the passes bound pipelines and descriptors of their own: the next draw binds everything again
     vk_fg_cpu(kern_now_ns() - c0);
+}
+
+// Overhaul water SSR + DoF when neither an upscaler nor frame generation is active (FXAA / No AA).
+static void overhaul_water_only(VkExec *ex) {
+    const VkExecTarget *t = &D.color, *z = &D.depth;
+    if (!ex->chunked) D.done = 1;
+    if (!t->img || !z->img) return;
+    VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                         z->level, z->base_layer, 1, 0);
+    if (!zv) return;
+    vk_exec_barrier(ex);
+    vk_overhaul_water_exec(ex, t, z, zv, VK_NULL_HANDLE, D.cam_addr, 0.0f, 0.0f);
+    vk_exec_draw_new_cb(ex);
 }
 
 // The scan resolved its targets without making entries (vk_texture_revive); a record made on a chunk takes their images
@@ -2123,7 +2137,11 @@ void vk_dlaa_exec(VkExec *ex, const VkExecJob *j) {
         if (dl_active()) mask_snapshot(ex, &t);
         return;
     }
-    if (!dl_active()) return fg_motion(ex);
+    if (!dl_active()) {
+        if (D.fg) fg_motion(ex);
+        else overhaul_water_only(ex);
+        return;
+    }
     if (!t.tex) return evaluate(ex, NULL);
     D.up = 1;
     evaluate(ex, &t);
@@ -2212,7 +2230,7 @@ void vk_dlaa_frame(void) {
     }
     if (!track()) return;
     D.fx_on = dl_active() && cfg_bool("TOTK_DLAA_EFFECTS_AFTER");   // DLSS's point alone
-    if (!D.done) D.frames_missed++;
+    if (!D.done && (dl_active() || D.fg)) D.frames_missed++;
     else D.fx_steady = D.fx_seen ? D.fx_steady + (D.fx_steady < FX_STEADY) : 0;
     D.fx_seen = D.fx_open = D.fx_bad = D.fx_comp = 0;
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;   // jittered but not resolved: that frame shook
