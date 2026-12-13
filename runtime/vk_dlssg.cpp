@@ -104,6 +104,14 @@ static struct {
     VkFormat hl_fmt;
     uint32_t hl_w, hl_h;
     int hl_inited;
+
+    // Persistent Depth & MotionVectors copy images (VMA-owned, never aliased/freed by NVN pools)
+    VkImage dp_img, mv_img;
+    VmaAllocation dp_mem, mv_mem;
+    VkImageView dp_view, mv_view;
+    VkFormat dp_fmt;
+    uint32_t sc_w, sc_h;
+    int sc_inited;
 } G = {.wanted = -1, .lk = PLAT_MUTEX_INIT, .last_mode = -1};
 
 static bool invert4x4_d(const double m[16], double inv[16]) {
@@ -210,6 +218,88 @@ static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
         return 0;
     }
     G.hl_w = w; G.hl_h = h; G.hl_fmt = fmt; G.hl_inited = 0;
+    return 1;
+}
+
+static void destroy_scene_copies(void) {
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    if (G.dp_view) { vkDestroyImageView(c->device, G.dp_view, NULL); G.dp_view = VK_NULL_HANDLE; }
+    if (G.dp_img)  { vmaDestroyImage(c->vma, G.dp_img, G.dp_mem); G.dp_img = VK_NULL_HANDLE; G.dp_mem = NULL; }
+    if (G.mv_view) { vkDestroyImageView(c->device, G.mv_view, NULL); G.mv_view = VK_NULL_HANDLE; }
+    if (G.mv_img)  { vmaDestroyImage(c->vma, G.mv_img, G.mv_mem); G.mv_img = VK_NULL_HANDLE; G.mv_mem = NULL; }
+    G.sc_w = G.sc_h = 0;
+    G.dp_fmt = VK_FORMAT_UNDEFINED;
+    G.sc_inited = 0;
+}
+
+static int ensure_scene_copies(uint32_t w, uint32_t h, VkFormat depth_fmt) {
+    if (G.dp_img && G.mv_img && G.sc_w == w && G.sc_h == h && G.dp_fmt == depth_fmt) return 1;
+    VkCtx *c = vk_ctx();
+    if (!c || !c->vma) return 0;
+    if (G.dp_img || G.mv_img) {
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);
+        vk_queue_unlock();
+        destroy_scene_copies();
+    }
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+
+    VkImageCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = depth_fmt,
+        .extent = {w, h, 1},
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vmaCreateImage(c->vma, &dci, &ai, &G.dp_img, &G.dp_mem, NULL) != VK_SUCCESS) {
+        destroy_scene_copies();
+        return 0;
+    }
+    VkImageViewCreateInfo dvci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = G.dp_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = depth_fmt,
+        .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+    };
+    if (vkCreateImageView(c->device, &dvci, NULL, &G.dp_view) != VK_SUCCESS) {
+        destroy_scene_copies();
+        return 0;
+    }
+
+    VkImageCreateInfo mci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16_SFLOAT,
+        .extent = {w, h, 1},
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vmaCreateImage(c->vma, &mci, &ai, &G.mv_img, &G.mv_mem, NULL) != VK_SUCCESS) {
+        destroy_scene_copies();
+        return 0;
+    }
+    VkImageViewCreateInfo mvci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = G.mv_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R16G16_SFLOAT,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    if (vkCreateImageView(c->device, &mvci, NULL, &G.mv_view) != VK_SUCCESS) {
+        destroy_scene_copies();
+        return 0;
+    }
+
+    G.sc_w = w; G.sc_h = h; G.dp_fmt = depth_fmt; G.sc_inited = 0;
     return 1;
 }
 
@@ -360,6 +450,7 @@ extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) {
 extern "C" void vk_dlssg_shutdown(void) {
     if (!G.sl_inited) return;
     destroy_hudless();
+    destroy_scene_copies();
     if (G.active && G.slFreeResources) {
         sl::ViewportHandle vp(0);
         G.slFreeResources(sl::kFeatureDLSS_G, vp);
@@ -612,23 +703,81 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     c.motionVectorsDilated = sl::Boolean::eFalse;
     c.motionVectorsJittered = sl::Boolean::eFalse;
 
+    if (!ensure_scene_copies(w, h, depth_fmt)) return;
+
+    if (!G.sc_inited) {
+        VkImageMemoryBarrier2 ib[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = G.dp_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = G.mv_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+        };
+        VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = ib};
+        vkCmdPipelineBarrier2(cb, &dep);
+        G.sc_inited = 1;
+    }
+
+    VkImageCopy ic_d = {
+        .srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .extent = {w, h, 1},
+    };
+    vkCmdCopyImage(cb, depth_img, VK_IMAGE_LAYOUT_GENERAL, G.dp_img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic_d);
+
+    VkImageCopy ic_m = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .extent = {w, h, 1},
+    };
+    vkCmdCopyImage(cb, mv_img, VK_IMAGE_LAYOUT_GENERAL, G.mv_img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic_m);
+
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+    };
+    VkDependencyInfo dep_after = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &dep_after);
+
     sl::ViewportHandle vp(0);
     sl::Result rc = G.slSetConstants(c, *tok, vp);
 
-    sl::Resource r_depth(sl::ResourceType::eTex2d, (void *)depth_img, nullptr, (void *)depth_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
+    sl::Resource r_depth(sl::ResourceType::eTex2d, (void *)G.dp_img, nullptr, (void *)G.dp_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_depth.width = w; r_depth.height = h; r_depth.nativeFormat = (uint32_t)depth_fmt;
     r_depth.mipLevels = 1; r_depth.arrayLayers = 1;
-    r_depth.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    r_depth.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-    sl::Resource r_mv(sl::ResourceType::eTex2d, (void *)mv_img, nullptr, (void *)mv_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
+    sl::Resource r_mv(sl::ResourceType::eTex2d, (void *)G.mv_img, nullptr, (void *)G.mv_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_mv.width = w; r_mv.height = h; r_mv.nativeFormat = (uint32_t)VK_FORMAT_R16G16_SFLOAT;
     r_mv.mipLevels = 1; r_mv.arrayLayers = 1;
-    r_mv.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    r_mv.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
 
     sl::Extent ext{0, 0, w, h};
     sl::ResourceTag tags[2] = {
-        sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ext),
-        sl::ResourceTag(&r_mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ext),
+        sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
+        sl::ResourceTag(&r_mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext),
     };
     sl::Result rt = G.slSetTagForFrame(*tok, vp, tags, 2, (sl::CommandBuffer *)cb);
 
