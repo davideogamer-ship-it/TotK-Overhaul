@@ -78,12 +78,16 @@ static struct {
     PFN_vkQueueSubmit2 p_vkQueueSubmit2;
 
     // Runtime state
-    sl::FrameToken *cur_token;
+    sl::FrameToken *rec_token;
+    sl::FrameToken *ready_token;
     uint32_t frame_idx;
     int last_mode;   // -1 unset, 0 off, 1 on
     uint32_t last_status;
     uint32_t last_presented;
     int status_logged;
+    int tag_logged;
+    int tag_errs;
+    int err_logged;
     volatile int presented_mult;
     int reflex_on;
     uint32_t present_cnt;
@@ -289,8 +293,9 @@ extern "C" int vk_dlssg_init_pre_instance(void) {
     const wchar_t *plugin_paths[] = {wdir};
     const sl::Feature feats[] = {sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS_G};
     sl::Preferences pref{};
+    const char *sl_v = cfg_get("TOTK_SL_VERBOSE");
     pref.showConsole = false;
-    pref.logLevel = sl::LogLevel::eDefault;
+    pref.logLevel = (sl_v && !strcmp(sl_v, "1")) ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
     pref.pathsToPlugins = plugin_paths;
     pref.numPathsToPlugins = 1;
     pref.pathToLogsAndData = wdir;
@@ -423,6 +428,13 @@ extern "C" VkResult vk_dlssg_acquire_next_image(VkDevice dev, VkSwapchainKHR sc,
     return (G.sl_inited && G.p_vkAcquireNextImageKHR) ? G.p_vkAcquireNextImageKHR(dev, sc, timeout, sem, fence, idx)
                                                       : vkAcquireNextImageKHR(dev, sc, timeout, sem, fence, idx);
 }
+static void on_api_error(const sl::APIError &e) {
+    if (!G.err_logged) {
+        G.err_logged = 1;
+        rt_log("dlssg: API error vkRes=%d", (int)e.vkRes);
+    }
+}
+
 extern "C" VkResult vk_dlssg_queue_present(VkQueue q, const VkPresentInfoKHR *pi) {
     if (!(G.sl_inited && G.p_vkQueuePresentKHR)) return vkQueuePresentKHR(q, pi);
 
@@ -440,7 +452,8 @@ extern "C" VkResult vk_dlssg_queue_present(VkQueue q, const VkPresentInfoKHR *pi
             opt.mode = want_on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
             opt.numFramesToGenerate = 1;
             opt.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
+            opt.onErrorCallback = on_api_error;
             sl::Result sr = G.slDLSSGSetOptions(vp, opt);
             G.last_mode = want_on;
             G.present_cnt = 0;
@@ -459,7 +472,8 @@ extern "C" VkResult vk_dlssg_queue_present(VkQueue q, const VkPresentInfoKHR *pi
             opt.mode = sl::DLSSGMode::eOn;
             opt.numFramesToGenerate = 1;
             opt.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            opt.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
+            opt.onErrorCallback = on_api_error;
             sl::DLSSGState st{};
             G.slDLSSGGetState(vp, st, &opt);
             int mult = (st.numFramesActuallyPresented >= 2) ? (int)st.numFramesActuallyPresented : 1;
@@ -491,7 +505,7 @@ extern "C" void vk_dlssg_frame_begin(void) {
     uint32_t idx = ++G.frame_idx;
     sl::FrameToken *tok = NULL;
     if (G.slGetNewFrameToken(tok, &idx) == sl::Result::eOk && tok) {
-        G.cur_token = tok;
+        G.rec_token = tok;
     }
     plat_mutex_unlock(&G.lk);
 }
@@ -499,7 +513,7 @@ extern "C" void vk_dlssg_frame_begin(void) {
 extern "C" void vk_dlssg_reflex_sleep(void) {
     if (!G.active || !G.slReflexSleep) return;
     plat_mutex_lock(&G.lk);
-    sl::FrameToken *tok = G.cur_token;
+    sl::FrameToken *tok = G.rec_token;
     plat_mutex_unlock(&G.lk);
     if (tok) G.slReflexSleep(*tok);
 }
@@ -508,7 +522,9 @@ extern "C" void vk_dlssg_reflex_marker(int marker) {
     if (!G.active || !G.slPCLSetMarker) return;
     if (marker < 0 || marker > 5) return;
     plat_mutex_lock(&G.lk);
-    sl::FrameToken *tok = G.cur_token;
+    sl::FrameToken *tok = (marker == 4 || marker == 5)
+                              ? (G.ready_token ? G.ready_token : G.rec_token)
+                              : G.rec_token;
     plat_mutex_unlock(&G.lk);
     if (tok) G.slPCLSetMarker((sl::PCLMarker)marker, *tok);
 }
@@ -519,9 +535,9 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
                                    uint32_t w, uint32_t h, uint32_t ow, uint32_t oh,
                                    float jx, float jy, int reset, const float *cam_rows, int depth_inverted) {
     (void)ow; (void)oh;
-    if (!G.active || !G.cur_token || !cam_rows) return;
+    if (!G.active || !cam_rows) return;
     plat_mutex_lock(&G.lk);
-    sl::FrameToken *tok = G.cur_token;
+    sl::FrameToken *tok = G.rec_token;
     plat_mutex_unlock(&G.lk);
     if (!tok) return;
 
@@ -586,7 +602,7 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
     c.motionVectorsJittered = sl::Boolean::eFalse;
 
     sl::ViewportHandle vp(0);
-    G.slSetConstants(c, *tok, vp);
+    sl::Result rc = G.slSetConstants(c, *tok, vp);
 
     sl::Resource r_depth(sl::ResourceType::eTex2d, (void *)depth_img, nullptr, (void *)depth_view, (uint32_t)VK_IMAGE_LAYOUT_GENERAL);
     r_depth.width = w; r_depth.height = h; r_depth.nativeFormat = (uint32_t)depth_fmt;
@@ -603,14 +619,25 @@ extern "C" void vk_dlssg_tag_scene(VkCommandBuffer cb,
         sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
         sl::ResourceTag(&r_mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext),
     };
-    G.slSetTagForFrame(*tok, vp, tags, 2, (sl::CommandBuffer *)cb);
+    sl::Result rt = G.slSetTagForFrame(*tok, vp, tags, 2, (sl::CommandBuffer *)cb);
+
+    plat_mutex_lock(&G.lk);
+    G.ready_token = tok;
+    plat_mutex_unlock(&G.lk);
+
+    if (!G.tag_logged || ((rc != sl::Result::eOk || rt != sl::Result::eOk) && G.tag_errs < 5)) {
+        G.tag_logged = 1;
+        if (rc != sl::Result::eOk || rt != sl::Result::eOk) G.tag_errs++;
+        rt_log("dlssg: tag_scene %ux%u setConsts=%d setTags=%d depthFmt=%d inv=%d",
+               w, h, (int)rc, (int)rt, (int)depth_fmt, depth_inverted);
+    }
 }
 
 extern "C" void vk_dlssg_tag_hudless(VkCommandBuffer cb, VkImage src, VkFormat fmt,
                                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
-    if (!G.active || !G.cur_token || !src || !w || !h) return;
+    if (!G.active || !src || !w || !h) return;
     plat_mutex_lock(&G.lk);
-    sl::FrameToken *tok = G.cur_token;
+    sl::FrameToken *tok = G.rec_token;
     plat_mutex_unlock(&G.lk);
     if (!tok) return;
 

@@ -320,6 +320,7 @@ static int reflex_mode_from_cfg(void) {
 }
 
 static void reflex_apply_locked(void) {
+    if (vk_dlssg_active()) return;
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_sc) return;
     if (!g_reflex_set_mode) {
@@ -548,7 +549,8 @@ static void flip_one(void) {
     // A generated picture goes out between two frames whose IDs follow each other: no ID is left for it, and the
     // game's frame after it keeps the one its markers were set with (the rule of PR #1089)
     int with_id = c && c->has_nv_reflex && !generated;
-    if (with_id) {
+    int sl_reflex = vk_dlssg_active() && !generated;
+    if (with_id || sl_reflex) {
         // The frame's own ID; a present without one (a probe, a skipped frame's neighbour) takes the next free value,
         // as present IDs must grow on a swapchain
         pid = frame_pid > g_last_pid ? frame_pid : g_last_pid + 1;
@@ -560,14 +562,14 @@ static void flip_one(void) {
     }
     if (!generated) vk_antilag_present(frame_pid);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                           .pNext = with_id ? &pid_info : NULL,
+                           .pNext = (with_id && !sl_reflex) ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &idx};
     vk_queue_lock();
     VkResult r = vk_dlssg_queue_present(c->gfx_queue, &pi);
     vk_queue_unlock();
-    if (with_id) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
+    if (with_id || sl_reflex) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
     if (c && !generated) latency_note(c, pid ? pid : frame_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
@@ -647,7 +649,7 @@ static int build_swapchain(void) {
     };
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .pNext = (c->has_nv_reflex) ? &sci : NULL,
+        .pNext = (c->has_nv_reflex && !vk_dlssg_active()) ? &sci : NULL,
         .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
