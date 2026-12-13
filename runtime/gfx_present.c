@@ -638,7 +638,7 @@ static int build_swapchain(void) {
     if (count > 8) count = 8;
 
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    vk_dlssg_device_wait_idle(c->device);
     VkSwapchainKHR old = g_sc;
     VkSwapchainLatencyCreateInfoNV sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
@@ -1174,7 +1174,7 @@ void gfx_window_release_vk(void) {
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_dlssg_device_wait_idle(c->device);
         vk_queue_unlock();
         g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
         menu_vk_release();
@@ -1200,7 +1200,7 @@ void gfx_window_release_vk(void) {
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         if (g_sc) vk_dlssg_destroy_swapchain(c->device, g_sc);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+        if (g_surface) vk_dlssg_destroy_surface(c->instance, g_surface);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }

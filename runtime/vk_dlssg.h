@@ -22,8 +22,12 @@ void vk_dlssg_shutdown(void);
 // Vulkan interposer wrappers (1-line passthrough when !vk_dlssg_wanted())
 VkResult vk_dlssg_create_instance(const VkInstanceCreateInfo *ci, VkInstance *out);
 void     vk_dlssg_destroy_instance(VkInstance inst);
+VkResult vk_dlssg_enumerate_physical_devices(VkInstance inst, uint32_t *count, VkPhysicalDevice *devs);
+VkResult vk_dlssg_create_win32_surface(VkInstance inst, void *hwnd, VkSurfaceKHR *out);
+void     vk_dlssg_destroy_surface(VkInstance inst, VkSurfaceKHR surf);
 VkResult vk_dlssg_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci, VkDevice *out);
 void     vk_dlssg_destroy_device(VkDevice dev);
+VkResult vk_dlssg_device_wait_idle(VkDevice dev);
 void     vk_dlssg_get_device_queue(VkDevice dev, uint32_t fam, uint32_t idx, VkQueue *out);
 VkResult vk_dlssg_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out);
 void     vk_dlssg_destroy_swapchain(VkDevice dev, VkSwapchainKHR sc);

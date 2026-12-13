@@ -211,10 +211,10 @@ static int name_has(const char *s, const char *sub) {
 // TOTK_GPU_NAME (case-insensitive part of the name) overrides.
 static int pick_device(void) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_vk.instance, &n, NULL);
+    vk_dlssg_enumerate_physical_devices(g_vk.instance, &n, NULL);
     if (!n) { rt_log("vk: no Vulkan device"); return 0; }
     VkPhysicalDevice *pd = calloc(n, sizeof *pd);
-    vkEnumeratePhysicalDevices(g_vk.instance, &n, pd);
+    vk_dlssg_enumerate_physical_devices(g_vk.instance, &n, pd);
     const char *e = cfg_get("TOTK_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
     const char *name = cfg_get("TOTK_GPU_NAME");
@@ -523,7 +523,7 @@ static long g_errors_total;     // outlives the device so the probe can print it
 
 static void destroy_all(void) {
     gfx_window_release_vk();
-    if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
+    if (g_vk.device) vk_dlssg_device_wait_idle(g_vk.device);
     if (g_vk.device) vk_fg_release();
     if (g_vk.device) vk_dlssg_shutdown();
     if (g_vk.device) fsr3_release();

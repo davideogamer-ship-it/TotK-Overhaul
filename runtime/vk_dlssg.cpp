@@ -1,5 +1,11 @@
 // Native 2x NVIDIA DLSS-G (Frame Generation) via NVIDIA Streamline (runtime/vk_dlssg.cpp).
 // Strictly opt-in at startup via frame_gen = dlssg (TOTK_FRAME_GEN=dlssg).
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
+
 #include "vk_dlssg.h"
 
 #include <math.h>
@@ -56,8 +62,12 @@ static struct {
     // Streamline Vulkan interposer exports
     PFN_vkCreateInstance p_vkCreateInstance;
     PFN_vkDestroyInstance p_vkDestroyInstance;
+    PFN_vkEnumeratePhysicalDevices p_vkEnumeratePhysicalDevices;
+    PFN_vkCreateWin32SurfaceKHR p_vkCreateWin32SurfaceKHR;
+    PFN_vkDestroySurfaceKHR p_vkDestroySurfaceKHR;
     PFN_vkCreateDevice p_vkCreateDevice;
     PFN_vkDestroyDevice p_vkDestroyDevice;
+    PFN_vkDeviceWaitIdle p_vkDeviceWaitIdle;
     PFN_vkGetDeviceQueue p_vkGetDeviceQueue;
     PFN_vkCreateSwapchainKHR p_vkCreateSwapchainKHR;
     PFN_vkDestroySwapchainKHR p_vkDestroySwapchainKHR;
@@ -158,7 +168,7 @@ static int ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt) {
     if (!c || !c->vma) return 0;
     if (G.hl_img) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        vk_dlssg_device_wait_idle(c->device);
         vk_queue_unlock();
         destroy_hudless();
     }
@@ -244,8 +254,12 @@ extern "C" int vk_dlssg_init_pre_instance(void) {
 
     LOAD_SYM(p_vkCreateInstance, "vkCreateInstance");
     LOAD_SYM(p_vkDestroyInstance, "vkDestroyInstance");
+    LOAD_SYM(p_vkEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
+    LOAD_SYM(p_vkCreateWin32SurfaceKHR, "vkCreateWin32SurfaceKHR");
+    LOAD_SYM(p_vkDestroySurfaceKHR, "vkDestroySurfaceKHR");
     LOAD_SYM(p_vkCreateDevice, "vkCreateDevice");
     LOAD_SYM(p_vkDestroyDevice, "vkDestroyDevice");
+    LOAD_SYM(p_vkDeviceWaitIdle, "vkDeviceWaitIdle");
     LOAD_SYM(p_vkGetDeviceQueue, "vkGetDeviceQueue");
     LOAD_SYM(p_vkCreateSwapchainKHR, "vkCreateSwapchainKHR");
     LOAD_SYM(p_vkDestroySwapchainKHR, "vkDestroySwapchainKHR");
@@ -258,7 +272,8 @@ extern "C" int vk_dlssg_init_pre_instance(void) {
 
     if (!G.slInit || !G.slShutdown || !G.slIsFeatureSupported || !G.slGetFeatureFunction ||
         !G.slGetNewFrameToken || !G.slSetConstants || !G.slSetTagForFrame || !G.slFreeResources ||
-        !G.p_vkCreateInstance || !G.p_vkCreateDevice || !G.p_vkCreateSwapchainKHR || !G.p_vkQueuePresentKHR) {
+        !G.p_vkCreateInstance || !G.p_vkEnumeratePhysicalDevices || !G.p_vkCreateDevice ||
+        !G.p_vkCreateSwapchainKHR || !G.p_vkQueuePresentKHR) {
         rt_log("dlssg: sl.interposer.dll missing required exports; DLSS-G off");
         FreeLibrary(G.mod); G.mod = NULL;
         return 0;
@@ -286,8 +301,7 @@ extern "C" int vk_dlssg_init_pre_instance(void) {
     }
     G.sl_inited = 1;
     rt_log("dlssg: Streamline SDK v%u.%u.%u initialized (Vulkan interposer active)",
-           (unsigned)(sl::kSDKVersion >> 32), (unsigned)((sl::kSDKVersion >> 16) & 0xffff),
-           (unsigned)(sl::kSDKVersion & 0xffff));
+           (unsigned)SL_VERSION_MAJOR, (unsigned)SL_VERSION_MINOR, (unsigned)SL_VERSION_PATCH);
     return 1;
 }
 
@@ -358,12 +372,32 @@ extern "C" void vk_dlssg_destroy_instance(VkInstance inst) {
     if (G.sl_inited && G.p_vkDestroyInstance) G.p_vkDestroyInstance(inst, NULL);
     else vkDestroyInstance(inst, NULL);
 }
+extern "C" VkResult vk_dlssg_enumerate_physical_devices(VkInstance inst, uint32_t *count, VkPhysicalDevice *devs) {
+    return (G.sl_inited && G.p_vkEnumeratePhysicalDevices) ? G.p_vkEnumeratePhysicalDevices(inst, count, devs)
+                                                           : vkEnumeratePhysicalDevices(inst, count, devs);
+}
+extern "C" VkResult vk_dlssg_create_win32_surface(VkInstance inst, void *hwnd, VkSurfaceKHR *out) {
+    if (G.sl_inited && G.p_vkCreateWin32SurfaceKHR && hwnd) {
+        VkWin32SurfaceCreateInfoKHR ci = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        ci.hinstance = GetModuleHandleW(NULL);
+        ci.hwnd = (HWND)hwnd;
+        return G.p_vkCreateWin32SurfaceKHR(inst, &ci, NULL, out);
+    }
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+extern "C" void vk_dlssg_destroy_surface(VkInstance inst, VkSurfaceKHR surf) {
+    if (G.sl_inited && G.p_vkDestroySurfaceKHR) G.p_vkDestroySurfaceKHR(inst, surf, NULL);
+    else vkDestroySurfaceKHR(inst, surf, NULL);
+}
 extern "C" VkResult vk_dlssg_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci, VkDevice *out) {
     return (G.sl_inited && G.p_vkCreateDevice) ? G.p_vkCreateDevice(phys, ci, NULL, out) : vkCreateDevice(phys, ci, NULL, out);
 }
 extern "C" void vk_dlssg_destroy_device(VkDevice dev) {
     if (G.sl_inited && G.p_vkDestroyDevice) G.p_vkDestroyDevice(dev, NULL);
     else vkDestroyDevice(dev, NULL);
+}
+extern "C" VkResult vk_dlssg_device_wait_idle(VkDevice dev) {
+    return (G.sl_inited && G.p_vkDeviceWaitIdle) ? G.p_vkDeviceWaitIdle(dev) : vkDeviceWaitIdle(dev);
 }
 extern "C" void vk_dlssg_get_device_queue(VkDevice dev, uint32_t fam, uint32_t idx, VkQueue *out) {
     if (G.sl_inited && G.p_vkGetDeviceQueue) G.p_vkGetDeviceQueue(dev, fam, idx, out);
@@ -620,8 +654,12 @@ extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) { (voi
 extern "C" void vk_dlssg_shutdown(void) {}
 extern "C" VkResult vk_dlssg_create_instance(const VkInstanceCreateInfo *ci, VkInstance *out) { return vkCreateInstance(ci, NULL, out); }
 extern "C" void vk_dlssg_destroy_instance(VkInstance inst) { vkDestroyInstance(inst, NULL); }
+extern "C" VkResult vk_dlssg_enumerate_physical_devices(VkInstance inst, uint32_t *count, VkPhysicalDevice *devs) { return vkEnumeratePhysicalDevices(inst, count, devs); }
+extern "C" VkResult vk_dlssg_create_win32_surface(VkInstance inst, void *hwnd, VkSurfaceKHR *out) { (void)inst; (void)hwnd; (void)out; return VK_ERROR_EXTENSION_NOT_PRESENT; }
+extern "C" void vk_dlssg_destroy_surface(VkInstance inst, VkSurfaceKHR surf) { vkDestroySurfaceKHR(inst, surf, NULL); }
 extern "C" VkResult vk_dlssg_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo *ci, VkDevice *out) { return vkCreateDevice(phys, ci, NULL, out); }
 extern "C" void vk_dlssg_destroy_device(VkDevice dev) { vkDestroyDevice(dev, NULL); }
+extern "C" VkResult vk_dlssg_device_wait_idle(VkDevice dev) { return vkDeviceWaitIdle(dev); }
 extern "C" void vk_dlssg_get_device_queue(VkDevice dev, uint32_t fam, uint32_t idx, VkQueue *out) { vkGetDeviceQueue(dev, fam, idx, out); }
 extern "C" VkResult vk_dlssg_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out) { return vkCreateSwapchainKHR(dev, ci, NULL, out); }
 extern "C" void vk_dlssg_destroy_swapchain(VkDevice dev, VkSwapchainKHR sc) { vkDestroySwapchainKHR(dev, sc, NULL); }
