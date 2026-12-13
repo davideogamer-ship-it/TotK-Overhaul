@@ -180,6 +180,10 @@ static struct {
     OvhTarget vfx_t;            // Half-res (W/2 x H/2) RGBA16F Post-Particle isolated VFX delta
     OvhTarget dummy_r8;         // 1x1 R8_UNORM fallback when DLAA reactive mask is absent
     OvhTarget vis_t;            // Full-res (W x H) RGBA16F unified sun visibility (.r cascade, .g contact, .b combined)
+    OvhTarget gbuf3_snap_t;     // Sub-native DLSS snapshot of G-buffer color[3] (immune to post-pass NVN pool aliasing)
+    OvhTarget gbuf0_snap_t;     // Sub-native DLSS snapshot of G-buffer color[0]
+    OvhTarget lin_snap_t;       // Sub-native DLSS snapshot of linear depth (R32F)
+    int gbuf_snap_valid;
     int ao_hist_idx;
     int ssr_hist_idx;
     int water_hist_idx;
@@ -1258,6 +1262,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     O.frame_w = j->scene.width;
     O.frame_h = j->scene.height;
     O.frame_ready = 1;
+    O.gbuf_snap_valid = 0;
 
     VkDescriptorBufferInfo bi_gi = {O.gi_buf, 0, OVH_GI_BYTES};
     VkDescriptorBufferInfo bi_ubo = {O.ubo_buf, (VkDeviceSize)ubo_slot * OVH_UBO_STRIDE, sizeof(OvhGiUbo)};
@@ -1288,6 +1293,76 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     init_layout_if_needed(cb, &O.ssr_hist_t[0]);
     init_layout_if_needed(cb, &O.ssr_hist_t[1]);
     if (want_vis) init_layout_if_needed(cb, &O.vis_t);
+
+    // Sub-native DLSS runs vk_overhaul_water_exec at the scaling pass (after bloom/post),
+    // by which time TotK's NVN physical pool can alias/overwrite gbuf3 (rows y=0..511).
+    // Snapshot gbuf3/gbuf0/lin_depth here while they are fresh (0.00 ms at Native DLAA).
+    unsigned out_sz[2] = {0, 0}, scn_sz[2] = {0, 0};
+    res_sizes(out_sz, scn_sz);
+    int want_gbuf_snap = (out_sz[0] > 0u && j->scene.width < out_sz[0]) &&
+                         ((cfg.water_on && cfg.water_strength > 0) || cfg.debug_view == 15);
+    if (want_gbuf_snap) {
+        int g3_ok = j->gbuf3.img && j->gbuf3.image &&
+                    j->gbuf3.width == j->scene.width && j->gbuf3.height == j->scene.height &&
+                    (j->gbuf3.img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                    ensure_target_fmt(c, &O.gbuf3_snap_t, j->scene.width, j->scene.height, j->gbuf3.format, "GBuf3Snap");
+        int g0_ok = j->gbuf0.img && j->gbuf0.image &&
+                    j->gbuf0.width == j->scene.width && j->gbuf0.height == j->scene.height &&
+                    (j->gbuf0.img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                    ensure_target_fmt(c, &O.gbuf0_snap_t, j->scene.width, j->scene.height, j->gbuf0.format, "GBuf0Snap");
+        int lin_ok = j->depth.img && j->depth.image &&
+                     j->depth.width == j->scene.width && j->depth.height == j->scene.height &&
+                     (j->depth.img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                     ensure_target_fmt(c, &O.lin_snap_t, j->scene.width, j->scene.height, VK_FORMAT_R32_SFLOAT, "LinDepthSnap");
+        if (g3_ok || g0_ok || lin_ok) {
+            if (g3_ok) init_layout_if_needed(cb, &O.gbuf3_snap_t);
+            if (g0_ok) init_layout_if_needed(cb, &O.gbuf0_snap_t);
+            if (lin_ok) init_layout_if_needed(cb, &O.lin_snap_t);
+            VkMemoryBarrier2 mb_pre = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            };
+            VkDependencyInfo dep_pre = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_pre};
+            vkCmdPipelineBarrier2(cb, &dep_pre);
+            if (g3_ok) {
+                VkImageCopy ic = {
+                    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, j->gbuf3.level, j->gbuf3.base_layer, 1},
+                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .extent = {j->scene.width, j->scene.height, 1},
+                };
+                vkCmdCopyImage(cb, j->gbuf3.image, VK_IMAGE_LAYOUT_GENERAL, O.gbuf3_snap_t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            }
+            if (g0_ok) {
+                VkImageCopy ic = {
+                    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, j->gbuf0.level, j->gbuf0.base_layer, 1},
+                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .extent = {j->scene.width, j->scene.height, 1},
+                };
+                vkCmdCopyImage(cb, j->gbuf0.image, VK_IMAGE_LAYOUT_GENERAL, O.gbuf0_snap_t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            }
+            if (lin_ok) {
+                VkImageCopy ic = {
+                    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, j->depth.level, j->depth.base_layer, 1},
+                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .extent = {j->scene.width, j->scene.height, 1},
+                };
+                vkCmdCopyImage(cb, j->depth.image, VK_IMAGE_LAYOUT_GENERAL, O.lin_snap_t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            }
+            VkMemoryBarrier2 mb_post = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            };
+            VkDependencyInfo dep_post = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_post};
+            vkCmdPipelineBarrier2(cb, &dep_post);
+            O.gbuf_snap_valid = 1;
+        }
+    }
 
     // Clear 8 MiB World-Space GI cache on first frame, manual request, or sustained teleport (> 50 m for 3 consecutive frames)
     const char *clear_reason = NULL;
@@ -1736,13 +1811,15 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
     if (color->width != O.frame_w || color->height != O.frame_h) return 0;
     if (!(color->img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
 
-    VkImageView scene_v = vk_exec_target_view(color->img, color->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
-    VkImageView lin_v = O.frame_depth_img ? vk_exec_target_view(O.frame_depth_img, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
-    if (!scene_v || !lin_v) return 0;
-    VkImageView g0_v = O.frame_gbuf0_img ? vk_exec_target_view(O.frame_gbuf0_img, O.frame_gbuf0_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
-    VkImageView g3_v = O.frame_gbuf3_img ? vk_exec_target_view(O.frame_gbuf3_img, O.frame_gbuf3_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
-
     uint32_t w = color->width, h = color->height;
+    VkImageView scene_v = vk_exec_target_view(color->img, color->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+    int use_lin_snap = (O.gbuf_snap_valid && O.lin_snap_t.view && O.lin_snap_t.w == w && O.lin_snap_t.h == h);
+    int use_g0_snap  = (O.gbuf_snap_valid && O.gbuf0_snap_t.view && O.gbuf0_snap_t.w == w && O.gbuf0_snap_t.h == h);
+    int use_g3_snap  = (O.gbuf_snap_valid && O.gbuf3_snap_t.view && O.gbuf3_snap_t.w == w && O.gbuf3_snap_t.h == h);
+    VkImageView lin_v = use_lin_snap ? O.lin_snap_t.view : (O.frame_depth_img ? vk_exec_target_view(O.frame_depth_img, VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE);
+    if (!scene_v || !lin_v) return 0;
+    VkImageView g0_v = use_g0_snap ? O.gbuf0_snap_t.view : (O.frame_gbuf0_img ? vk_exec_target_view(O.frame_gbuf0_img, O.frame_gbuf0_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE);
+    VkImageView g3_v = use_g3_snap ? O.gbuf3_snap_t.view : (O.frame_gbuf3_img ? vk_exec_target_view(O.frame_gbuf3_img, O.frame_gbuf3_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE);
     VkCtx *c = vk_ctx();
     if (!ensure_target(c, &O.water_t, w, h, "WaterSSR")) return 0;
     if (!ensure_target_fmt(c, &O.water_meta_t, w, h, VK_FORMAT_R16_SFLOAT, "WaterMeta")) return 0;
@@ -1784,7 +1861,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         static uint32_t d15_w = 0, d15_h = 0;
         if (w != d15_w || h != d15_h) {
             d15_w = w; d15_h = h;
-            rt_log("vk_overhaul: dbg15 water color=%ux%u depth=%ux%u lin=%ux%u g3=%ux%u g0=%ux%u frame=%ux%u proj=(%.3f,%.3f,%.1f,%.3f) meta_w=0x%x",
+            rt_log("vk_overhaul: dbg15 water color=%ux%u depth=%ux%u lin=%ux%u g3=%ux%u g0=%ux%u frame=%ux%u proj=(%.3f,%.3f,%.1f,%.3f) meta_w=0x%x snap=(%d,%d,%d)",
                    color->width, color->height,
                    depth->width, depth->height,
                    O.frame_depth_img ? O.frame_depth_img->width : 0u, O.frame_depth_img ? O.frame_depth_img->height : 0u,
@@ -1792,7 +1869,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
                    O.frame_gbuf0_img ? O.frame_gbuf0_img->width : 0u, O.frame_gbuf0_img ? O.frame_gbuf0_img->height : 0u,
                    O.frame_w, O.frame_h,
                    wu->proj_info[0], wu->proj_info[1], wu->proj_info[2], wu->proj_info[3],
-                   wu->meta[3]);
+                   wu->meta[3], use_lin_snap, use_g0_snap, use_g3_snap);
         }
     }
 
@@ -2273,6 +2350,9 @@ void vk_overhaul_release(void) {
     destroy_target(c->device, &O.water_hist_t[1]);
     destroy_target(c->device, &O.dof_tmp_t);
     destroy_target(c->device, &O.vis_t);
+    destroy_target(c->device, &O.gbuf3_snap_t);
+    destroy_target(c->device, &O.gbuf0_snap_t);
+    destroy_target(c->device, &O.lin_snap_t);
     destroy_target(c->device, &O.vfx_t);
     destroy_target(c->device, &O.dummy_r8);
     if (O.vfx_flag_buf) { vkDestroyBuffer(c->device, O.vfx_flag_buf, NULL); O.vfx_flag_buf = VK_NULL_HANDLE; }
