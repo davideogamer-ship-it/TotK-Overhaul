@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "TotK Recomp",
-  "repo": "valentderah/totk-pc-recomp",
+  "name": "TotK Overhaul",
+  "repo": "davideogamer-ship-it/TotK-Overhaul",
   "inputs": [
     {
       "id": "game",
