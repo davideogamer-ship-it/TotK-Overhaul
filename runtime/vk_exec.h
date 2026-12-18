@@ -88,6 +88,7 @@ typedef struct VkExecJob {
     float cam_vp[16];                    // Overhaul: c4 rows 3..6 row-major 4x4 view-projection for temporal reprojection
     float cam_zproj[8];                  // Overhaul: c4 rows 9..10 (pz, pw) for exact D32F -> view-Z linearization
     uint64_t cam_addr;                   // Overhaul: guest address of c4 camera block for atomic vk_usnap_bytes lookup
+    VkTextureRef encl;                   // contact: the enclosure cube, if still live at execution
     float pc[16];                        // the march's push constants
 } VkExecJob;
 

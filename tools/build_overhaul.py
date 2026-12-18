@@ -224,10 +224,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Isolated fast-relink build driver for TotK-Overhaul.")
     ap.add_argument("--install", default=str(TOTK_INSTALL),
                     help=r"install folder holding build-kit/ and build-cache/ (default: the dev machine's F:\Games\TOTK)")
+    ap.add_argument("--work", default=None,
+                    help="override work folder holding gen/ and build/ (keeps --install strictly read-only)")
     ap.add_argument("--out", default=None,
                     help="also copy the linked exe here (e.g. the install folder's totk-overhaul.exe)")
     args = ap.parse_args()
     configure(args.install)
+    if args.work:
+        global WORK_BUILD, WORK_GEN
+        work = Path(args.work).resolve()
+        WORK_GEN = work / "gen"
+        WORK_BUILD = work / "build"
     t0 = time.perf_counter()
     ensure_overhaul_shaders()
     check_overhaul_bindings()
