@@ -1,13 +1,15 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "overhaul_common.glsl"
-// Clean-room MIT Half-Resolution G-Buffer Stochastic SSR (SSSR) with Zero-Division (uv, 1/Z) Raymarch
-// + 8 MiB World-Space GI Cache Ray-Miss Fallback + Optional OoT Switch 2 wet_mask Roughness Polish.
-// Dispatched concurrently with XeGTAO + VolFog behind a single Sync2 compute barrier.
+// Clean-room MIT Half-Resolution Frostbite-Style G-Buffer Stochastic SSR Hit Tracer (overhaul_sssr.comp)
+// Decoupled hit-buffer pass: outputs (hit_uv.x, hit_uv.y, hit_dist, ray_pdf) into ssr_out with zero
+// scene_in reads during raymarch. Uses 2x2 normal-variance Specular AA, Heitz GGX VNDF sampling with
+// Frostbite tail trimming, and conservative Hi-Z skip-ahead (uv, 1/Z) traversal.
+// Sentinels in .z: -1.0 = matte/sky skip, -2.0 = semi-rough (0.72..0.88) GI+env fallback, 0.0 = traced miss, >0 = hit.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D lin_depth;
-layout(binding = 1) uniform sampler2D scene_in;
+layout(binding = 1) uniform sampler2D scene_in; // kept for layout compatibility (read in resolve via color_pyr)
 layout(binding = 2) uniform sampler2D gbuf3;
 layout(binding = 3) uniform sampler2D gbuf0;
 layout(binding = 4, rgba16f) uniform writeonly image2D ssr_out;
@@ -21,7 +23,7 @@ OVERHAUL_GICAM_PREFIX(6)
 #define OVERHAUL_HAS_VIEW_POS_GIUBO 1
 #include "overhaul_depth.glsl"
 layout(binding = 7) uniform sampler2D hiz_pyr;  // RG32F min/max view-Z pyramid (full_view); has_hiz=0 -> unused
-layout(binding = 8) uniform sampler2D sun_vis;  // half-res lighting target (.a = sun visibility); dummy-bound when unavailable
+layout(binding = 8) uniform sampler2D sun_vis;  // kept for layout compatibility (gate runs in resolve)
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
@@ -29,12 +31,6 @@ layout(push_constant) uniform Params {
     vec4 pad2;  // x: hiz_w, y: hiz_h, z: has_hiz (0/1), w: 0
     vec4 pad3;
 } pc;
-
-
-
-
-
-
 
 float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength) {
     uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
@@ -48,35 +44,31 @@ float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float 
     return r;
 }
 
+float ggx_d(float ndh, float a2) {
+    float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
 
-// Shadow integration (opt-in): scale SSR confidence by the game's sun
-// visibility at the receiver. p5_extra[2] = strength (0 = legacy), [3] = sun
-// target present. Floor 0.25 keeps ambient reflection alive in shadow.
-float ssr_shadow_gate(vec2 uv) {
-    float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
-    if (strength <= 0.001 || gi_ubo.p5_extra[3] < 0.5) return 1.0;
-    // meta.w bit 4: unified vis buffer (.b combined); else raw half-res (.a).
-    float vis = clamp(((gi_ubo.meta.w & 16u) != 0u)
-        ? textureLod(sun_vis, uv, 0.0).b
-        : textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
-    return mix(1.0, 0.25 + 0.75 * vis, strength);
+float smith_g1(float ndv, float a2) {
+    return (2.0 * ndv) / max(ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv), 1e-4);
 }
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
 
-    ivec2 full_px = clamp(px * 2, ivec2(0), ivec2(pc.full.xy) - 1);
+    ivec2 full_max = ivec2(pc.full.xy) - 1;
+    ivec2 full_px = clamp(px * 2, ivec2(0), full_max);
     float d0 = texelFetch(lin_depth, full_px, 0).x;
     float z = lin_to_z(d0);
     if (d0 <= 0.0 || d0 >= 0.995 || z > 90.0 || (gi_ubo.meta.w & 2u) == 0u) {
-        imageStore(ssr_out, px, vec4(0.0));
+        imageStore(ssr_out, px, vec4(0.0, 0.0, -1.0, 0.0));
         return;
     }
 
     vec4 g3 = texelFetch(gbuf3, full_px, 0);
     if (g3.r + g3.g + g3.b <= 1e-4) {
-        imageStore(ssr_out, px, vec4(0.0));
+        imageStore(ssr_out, px, vec4(0.0, 0.0, -1.0, 0.0));
         return;
     }
 
@@ -89,42 +81,60 @@ void main() {
     vec3 wPos0 = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
 
     float roughness = decode_totk_roughness(g3, obj_class, nW, wPos0, gi_ubo.p5_cfg.y);
-    // Roughness gate: skip matte grass/bark/dirt (> 0.88); use instant 1-lookup GI indirect specular for semi-rough stone (0.72..0.88)
+
+    // Tokuyoshi/Kaplanyan geometric Specular AA: inflate roughness on high-curvature edges/ridges
+    vec4 g3_r = texelFetch(gbuf3, clamp(full_px + ivec2(1, 0), ivec2(0), full_max), 0);
+    vec4 g3_d = texelFetch(gbuf3, clamp(full_px + ivec2(0, 1), ivec2(0), full_max), 0);
+    if (g3_r.r + g3_r.g + g3_r.b > 1e-4 && g3_d.r + g3_d.g + g3_d.b > 1e-4) {
+        vec3 dn1 = n - decode_totk_normal(g3_r);
+        vec3 dn2 = n - decode_totk_normal(g3_d);
+        float n_var = clamp(dot(dn1, dn1) + dot(dn2, dn2), 0.0, 0.5);
+        roughness = sqrt(clamp(roughness * roughness + n_var * 0.30, 0.0036, 1.0));
+    }
+
+    // Roughness gates: > 0.88 skip matte dirt/grass; 0.72..0.88 fast GI+env fallback in resolve
     if (roughness > 0.88) {
-        imageStore(ssr_out, px, vec4(0.0));
+        imageStore(ssr_out, px, vec4(0.0, 0.0, -1.0, 0.0));
         return;
     }
     if (roughness > 0.72) {
-        vec3 refl_fb = vec3(0.0);
-        float conf_fb = 0.0;
-        if (gi_ubo.meta.y != 0u) {
-            vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
-            vec3 R0 = reflect(-v, n);
-            vec3 rW = normalize(gi_ubo.cam_right.xyz * R0.x + gi_ubo.cam_up.xyz * R0.y + gi_ubo.cam_back.xyz * R0.z);
-            uint lod = gi_lod_for_dist(z);
-            vec4 fb = gi_lookup(wPos + rW * (gi_cell_size(lod) * 2.2), -rW, lod, gi_ubo.meta.x);
-            if (fb.a > 0.001) { refl_fb = fb.rgb; conf_fb = fb.a * 0.55; }
-        }
-        imageStore(ssr_out, px, vec4(refl_fb, conf_fb * ssr_shadow_gate(uv)));
+        imageStore(ssr_out, px, vec4(0.0, 0.0, -2.0, 0.0));
         return;
     }
 
     float r1 = ign(vec2(px) + vec2(pc.full.z * 5.588238, pc.full.z * 11.17647));
-    float r2 = ign(vec2(px) * 1.37 + vec2(pc.full.z * 7.31, pc.full.z * 3.17));
+    float r2 = ign(vec2(px.yx) + vec2(pc.full.z * 7.31 + 17.0, pc.full.z * 3.17 + 31.0));
 
-    // GGX cone perturbation around smooth G-buffer normal
+    // Eric Heitz GGX VNDF importance sampling with Frostbite tail bias (trims grazing fireflies)
     vec3 upRef = (abs(n.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 tV = normalize(cross(upRef, n));
     vec3 bV = cross(n, tV);
-    float a = roughness * roughness * 0.42;
+    float alpha = clamp(roughness * roughness, 0.0036, 1.0);
+    float a2 = alpha * alpha;
+    vec3 v_t = vec3(dot(v, tV), dot(v, bV), max(dot(v, n), 1e-4));
+    vec3 v_h = normalize(vec3(alpha * v_t.x, alpha * v_t.y, v_t.z));
+    float lensq = v_h.x * v_h.x + v_h.y * v_h.y;
+    vec3 T1 = (lensq > 1e-7) ? vec3(-v_h.y, v_h.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(v_h, T1);
+    float u2 = r2 * 0.82; // Frostbite tail trimming
+    float rr = sqrt(clamp(u2, 0.0, 1.0));
     float phi = r1 * 6.2831853;
-    float sin_t = clamp(a * sqrt(r2 / max(1.0 - r2, 0.05)), 0.0, 0.85);
-    vec3 h = normalize(n + (tV * cos(phi) + bV * sin(phi)) * sin_t);
+    float t1 = rr * cos(phi);
+    float t2 = rr * sin(phi);
+    float s_mix = 0.5 * (1.0 + v_h.z);
+    t2 = (1.0 - s_mix) * sqrt(max(1.0 - t1 * t1, 0.0)) + s_mix * t2;
+    vec3 n_h = t1 * T1 + t2 * T2 + sqrt(max(1.0 - t1 * t1 - t2 * t2, 0.0)) * v_h;
+    vec3 h_t = normalize(vec3(alpha * n_h.x, alpha * n_h.y, max(0.0, n_h.z)));
+    vec3 h = normalize(tV * h_t.x + bV * h_t.y + n * h_t.z);
     vec3 R = reflect(-v, h);
     if (dot(R, n) <= 0.02) {
         imageStore(ssr_out, px, vec4(0.0));
         return;
     }
+
+    float ndh = max(dot(n, h), 0.0);
+    float ndv = max(dot(n, v), 1e-4);
+    float ray_pdf = clamp(ggx_d(ndh, a2) * smith_g1(ndv, a2) / max(4.0 * ndv, 1e-4), 1e-4, 50.0);
 
     // Zero-division (uv, 1/Z) screen-space raymarch
     vec3 p0 = p + n * (0.04 + z * 0.004);
@@ -156,15 +166,11 @@ void main() {
     int steps = int(mix((gi_ubo.p5_cfg.w < 0.5) ? 14.0 : 20.0, 8.0, clamp(roughness / 0.72, 0.0, 1.0)));
     bool hit = false;
     vec2 hit_uv = vec2(0.0);
-    float hit_t = 0.0;
+    float hit_z = z;
     float prev_s = 0.0;
     float prev_rz = -p0.z;
     float prev_sz = z;
 
-    // Hi-Z skip-ahead (Phase 15): same (uv,1/Z) march and hit tests as before,
-    // but segments provably in front of the cell's min-Z (or behind max-Z +
-    // thickness) are jumped over instead of sampled. Conservative: a skipped
-    // segment can never contain a hit the linear march would have found.
     bool use_hiz = (pc.pad2.z > 0.5);
     vec2 P0 = uv0 * pc.full.xy;
     vec2 dP = (uv_end - uv0) * pc.full.xy;
@@ -176,7 +182,7 @@ void main() {
         float s = pow(frac, 1.35);
         if (use_hiz && ray_pix_len >= 8.0 && s_cur > 0.0 && s_cur < s) {
             vec2 Pcur = P0 + dP * s_cur;
-            vec2 cz_mm = texelFetch(hiz_pyr, clamp(ivec2(floor(Pcur / 8.0)), ivec2(0), ivec2(pc.pad2.xy / 8.0) - 1), 2).xy;  // mip2 texel = 8x8 full-res px
+            vec2 cz_mm = texelFetch(hiz_pyr, clamp(ivec2(floor(Pcur / 8.0)), ivec2(0), ivec2(pc.pad2.xy / 8.0) - 1), 2).xy;
             float rz_a = 1.0 / mix(invZ0, invZ_end, s_cur);
             float rz_b = 1.0 / mix(invZ0, invZ_end, s);
             float rz_lo = min(rz_a, rz_b), rz_hi = max(rz_a, rz_b);
@@ -201,7 +207,6 @@ void main() {
         bool crossed = (prev_rz <= prev_sz + 0.06) && (rz > sz + 0.02);
         bool inside  = (rz > sz + 0.02) && (rz < sz + thick);
         if (inside || (crossed && rz < sz + thick * 2.0)) {
-            // 3-step binary refinement
             float lo = prev_s, hi = s;
             for (int b = 0; b < 3; b++) {
                 float mid = 0.5 * (lo + hi);
@@ -210,8 +215,9 @@ void main() {
                 float msz = lin_to_z(textureLod(lin_depth, muv, 0.0).x);
                 if (mrz > msz + 0.02) hi = mid; else lo = mid;
             }
-            hit_t = hi * t_clip;
             hit_uv = mix(uv0, uv_end, hi);
+            float hd_chk = textureLod(lin_depth, hit_uv, 0.0).x;
+            hit_z = (hd_chk > 0.0 && hd_chk < 0.995) ? lin_to_z(hd_chk) : (1.0 / mix(invZ0, invZ_end, hi));
             hit = true;
             break;
         }
@@ -220,33 +226,11 @@ void main() {
         prev_sz = sz;
     }
 
-    vec3 refl = vec3(0.0);
-    float conf = 0.0;
     if (hit) {
-        vec2 edge = min(hit_uv, 1.0 - hit_uv);
-        float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-        vec3 sc = max(textureLod(scene_in, hit_uv, 0.0).rgb, vec3(0.0));
-        float l = dot(sc, vec3(0.2126, 0.7152, 0.0722));
-        if (l > 4.0) sc *= (4.0 / l);
-        refl = sc;
-        conf = edge_fade * (1.0 - hit_t * 0.35);
+        vec3 hit_p = view_pos(hit_uv, hit_z);
+        float hit_dist = clamp(length(hit_p - p), 0.05, 500.0);
+        imageStore(ssr_out, px, vec4(hit_uv, hit_dist, ray_pdf));
+    } else {
+        imageStore(ssr_out, px, vec4(0.0));
     }
-
-    // World-Space 8 MiB GI Cache Ray-Miss Fallback (continuous off-screen reflections!)
-    if (conf < 0.95 && gi_ubo.meta.y != 0u) {
-        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
-        vec3 rW = normalize(gi_ubo.cam_right.xyz * R.x + gi_ubo.cam_up.xyz * R.y + gi_ubo.cam_back.xyz * R.z);
-        uint lod = gi_lod_for_dist(z);
-        float cs = gi_cell_size(lod);
-        vec4 fb = gi_lookup(wPos + rW * (cs * 2.5), -rW, lod, gi_ubo.meta.x);
-        if (fb.a <= 0.001) {
-            fb = gi_lookup(wPos + nW * (cs * 1.2), -nW, lod, gi_ubo.meta.x);
-        }
-        if (fb.a > 0.001) {
-            refl = mix(fb.rgb, refl, conf);
-            conf = max(conf, fb.a * 0.65);
-        }
-    }
-
-    imageStore(ssr_out, px, vec4(max(refl, vec3(0.0)), conf * ssr_shadow_gate(uv)));
 }

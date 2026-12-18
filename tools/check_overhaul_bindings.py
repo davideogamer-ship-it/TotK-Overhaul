@@ -53,14 +53,14 @@ def shader_bindings(name: str) -> dict:
         r"layout\(binding\s*=\s*(\d+)([^)]*)\)\s*"
         r"(?:uniform\s+)?"
         r"((?:readonly\s+|writeonly\s+|coherent\s+|volatile\s+|restrict\s+)*)"
-        r"(sampler2D|image2D|buffer\b|\w+)")
+        r"(sampler2D|samplerCube|image2DArray|image2D|buffer\b|\w+)")
     for m in pat.finditer(txt):
         n = int(m.group(1))
         qual = m.group(2)
         typ = m.group(4)
-        if typ == "sampler2D":
+        if typ in ("sampler2D", "samplerCube"):
             kind = "S"
-        elif typ == "image2D":
+        elif typ in ("image2D", "image2DArray"):
             kind = "I"
             fm = re.search(r"\b(rgba16f|r11f_g11f_b10f|rgba8|rg32f|r32f)\b", qual)
             fmts[n] = fm.group(1) if fm else "(none)"

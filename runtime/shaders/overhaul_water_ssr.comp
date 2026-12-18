@@ -24,12 +24,13 @@ OVERHAUL_GICAM_PREFIX(7)
 #include "overhaul_depth.glsl"
 layout(binding = 8) uniform sampler2D hiz_pyr;
 layout(binding = 9, r16f) uniform writeonly image2D water_meta_out;
+layout(binding = 10) uniform samplerCube env_cube;  // 64x64x6 persistent far-world/sky HDR cubemap
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
     vec4 full;  // x: full_w, y: full_h, z: frame_phase, w: 0
     vec4 pad2;  // x: jitter_uv.x, y: jitter_uv.y, z: wave_t_sec, w: 0
-    vec4 pad3;  // x: hiz_w0, y: hiz_h0, z: probe_slot (unused, kept for push-constant ABI), w: 0
+    vec4 pad3;  // x: hiz_w0, y: hiz_h0, z: has_env (0/1), w: is_outdoor (0/1)
 } pc;
 
 
@@ -292,16 +293,27 @@ void main() {
 
     vec3 refl = vec3(0.0);
     float conf = 0.0;
+    float hit_dist_raw = hit ? clamp(length(hit_w - wPos), 0.1, 2000.0) : 0.0;
     if (hit) {
         float edge_x = smoothstep(0.0, 0.06, min(hit_uv.x, 1.0 - hit_uv.x));
         float edge_y = smoothstep(0.0, 0.08, hit_uv.y) * smoothstep(0.0, 0.06, 1.0 - hit_uv.y);
         float edge_fade = edge_x * edge_y;
-        vec3 sc = max(textureLod(scene_in, hit_uv, 0.0).rgb, vec3(0.0));
-        if (hit_z > 30.0) {
-            vec2 dy = vec2(0.0, 0.50 * pc.size.w);
-            vec3 sc_u = max(textureLod(scene_in, clamp(hit_uv - dy, vec2(0.002), vec2(0.998)), 0.0).rgb, vec3(0.0));
-            vec3 sc_d = max(textureLod(scene_in, clamp(hit_uv + dy, vec2(0.002), vec2(0.998)), 0.0).rgb, vec3(0.0));
-            sc = sc * 0.50 + (sc_u + sc_d) * 0.25;
+        vec3 sc_sharp = ovh_sanitize_rgb(textureLod(scene_in, hit_uv, 0.0).rgb);
+        // Subtle Frostbite cone-mip softening: crisp silhouettes near Link/shore/trees,
+        // gentle Karis-weighted softening only at medium/far distance (no ColorPyr rebuild needed in Water).
+        float dist_ramp = smoothstep(3.0, 32.0, hit_dist_raw);
+        float mip_raw = cone_mip_from_dist(hit_dist_raw, hit_z, 0.028, pc.full.y, gi_ubo.proj_info.y, 1.45) * dist_ramp;
+        vec3 sc = sc_sharp;
+        if (mip_raw > 0.05) {
+            float rad = clamp(mip_raw * 1.45, 0.5, 2.5);
+            vec2 o = pc.size.zw * rad;
+            vec3 c0 = ovh_sanitize_rgb(textureLod(scene_in, clamp(hit_uv + vec2( o.x,  o.y), vec2(0.001), vec2(0.999)), 0.0).rgb);
+            vec3 c1 = ovh_sanitize_rgb(textureLod(scene_in, clamp(hit_uv + vec2(-o.x,  o.y), vec2(0.001), vec2(0.999)), 0.0).rgb);
+            vec3 c2 = ovh_sanitize_rgb(textureLod(scene_in, clamp(hit_uv + vec2( o.x, -o.y), vec2(0.001), vec2(0.999)), 0.0).rgb);
+            vec3 c3 = ovh_sanitize_rgb(textureLod(scene_in, clamp(hit_uv + vec2(-o.x, -o.y), vec2(0.001), vec2(0.999)), 0.0).rgb);
+            float w0 = karis_weight(c0), w1 = karis_weight(c1), w2 = karis_weight(c2), w3 = karis_weight(c3);
+            vec3 sc_soft = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+            sc = mix(sc_sharp, sc_soft, clamp(mip_raw * 0.40, 0.0, 0.58));
         }
         float l = dot(sc, vec3(0.2126, 0.7152, 0.0722));
         if (l > 5.5) sc *= (5.5 / l);
@@ -315,7 +327,7 @@ void main() {
             float sz_end = linearize_d32(textureLod(d32_depth, uv_end, 0.0).x);
             float sz_frac = sz_end / max(gi_ubo.proj_info.z, 1e-3);
             if (sz_frac >= 0.94) {
-                vec3 sky_c = max(textureLod(scene_in, uv_end, 0.0).rgb, vec3(0.0));
+                vec3 sky_c = ovh_sanitize_rgb(textureLod(scene_in, uv_end, 0.0).rgb);
                 float l = dot(sky_c, vec3(0.2126, 0.7152, 0.0722));
                 if (l > 4.5) sky_c *= (4.5 / l);
                 refl = sky_c;
@@ -328,18 +340,21 @@ void main() {
         }
     }
 
-    // Tier 2: Enclosed cave/interior GI ceiling fallback only
-    if (conf < 0.25 && gi_ubo.meta.y != 0u) {
+    // Tier 2: Continuous 5-tap top-row sky ratio prevents whole-pond binary strobing
+    // between cave GI and EnvCube when a single leaf/arch grazes the screen border.
+    bool used_gi_fb = false;
+    if (conf < 0.55) {
         float sky_thresh = gi_ubo.proj_info.z * 0.90;
-        float enc_max = max(max(linearize_d32(textureLod(d32_depth, vec2(0.15, 0.02), 0.0).x),
-                                linearize_d32(textureLod(d32_depth, vec2(0.38, 0.02), 0.0).x)),
-                            max(linearize_d32(textureLod(d32_depth, vec2(0.62, 0.02), 0.0).x),
-                                linearize_d32(textureLod(d32_depth, vec2(0.85, 0.02), 0.0).x)));
-        bool is_enclosed = (enc_max < sky_thresh);
-        // Soft factor: taps near the threshold fade the fallback instead of
-        // toggling it (same flicker class as the sky-fallback boundary).
-        float enc_soft = 1.0 - smoothstep(0.82, 0.90, enc_max / max(gi_ubo.proj_info.z, 1e-3));
-        if (is_enclosed) {
+        float s0 = step(sky_thresh, linearize_d32(textureLod(d32_depth, vec2(0.10, 0.03), 0.0).x));
+        float s1 = step(sky_thresh, linearize_d32(textureLod(d32_depth, vec2(0.30, 0.03), 0.0).x));
+        float s2 = step(sky_thresh, linearize_d32(textureLod(d32_depth, vec2(0.50, 0.03), 0.0).x));
+        float s3 = step(sky_thresh, linearize_d32(textureLod(d32_depth, vec2(0.70, 0.03), 0.0).x));
+        float s4 = step(sky_thresh, linearize_d32(textureLod(d32_depth, vec2(0.90, 0.03), 0.0).x));
+        float sky_ratio = (s0 + s1 + s2 + s3 + s4) * 0.20;
+        float env_sky_w = smoothstep(0.35, 0.85, sky_ratio);
+        float enc_w = 1.0 - smoothstep(0.05, 0.45, sky_ratio);
+
+        if (enc_w > 0.01 && conf < 0.25 && gi_ubo.meta.y != 0u) {
             vec3 hRightRaw = vec3(gi_ubo.cam_right.x, 0.0, gi_ubo.cam_right.z);
             float hrLen = length(hRightRaw);
             vec3 hRight = (hrLen > 1e-4) ? (hRightRaw / hrLen) : vec3(1.0, 0.0, 0.0);
@@ -353,22 +368,43 @@ void main() {
             float w_tot = fb0.a + fb1.a + fb2.a;
             vec3 fb_c = (fb0.rgb * fb0.a + fb1.rgb * fb1.a + fb2.rgb * fb2.a) / max(w_tot, 1e-4);
             float fb_a = clamp(w_tot * (1.0 / 3.0), 0.0, 1.0);
-            if (fb_a > 0.01) {
+            float gi_conf = fb_a * 0.42 * enc_w;
+            if (gi_conf > 0.01) {
                 refl = mix(fb_c, refl, conf);
-                conf = max(conf, fb_a * 0.42 * enc_soft);
+                conf = max(conf, gi_conf);
+                used_gi_fb = true;
+            }
+        }
+        if (!used_gi_fb && env_sky_w > 0.01 && pc.pad3.z > 0.5 && pc.pad3.w > 0.5) {
+            // Require high cubemap coverage (0.65..0.95) so sparse horizon smears
+            // never paint diamond holes or blotches across open water.
+            float env_mip = clamp(0.5 + (1.0 - rW.y) * 1.2, 0.5, 2.0);
+            vec4 e = textureLod(env_cube, rW, env_mip);
+            e = (any(isnan(e)) || any(isinf(e))) ? vec4(0.0) : max(e, vec4(0.0));
+            float ec_w = smoothstep(0.65, 0.95, e.a) * env_sky_w;
+            if (ec_w > 0.01) {
+                vec3 ec = ovh_sanitize_rgb(e.rgb / max(e.a, 1e-4));
+                float el = dot(ec, vec3(0.2126, 0.7152, 0.0722));
+                if (el > 4.5) ec *= (4.5 / el);
+                float env_conf = ec_w * 0.45;
+                refl = mix(ec, refl, conf);
+                conf = max(conf, env_conf);
             }
         }
     }
 
     float hit_dist_out = 0.0;
     if (hit) {
-        float hd = clamp(length(hit_w - wPos), 0.1, 2000.0);
-        hit_dist_out = hit_is_char ? -hd : hd;
+        float hd_clamped = clamp(hit_dist_raw, 0.1, 450.0);
+        hit_dist_out = hit_is_char ? -hd_clamped : hd_clamped;
+    } else if (used_gi_fb) {
+        // Realistic ~10 m cave ceiling distance avoids dragging GI fallback at infinity (500 m).
+        hit_dist_out = 10.0;
     } else if (conf > 0.05) {
         hit_dist_out = 500.0;
     }
 
 
-    imageStore(water_out, px, vec4(max(refl, vec3(0.0)), clamp(conf, 0.0, 1.0)));
+    imageStore(water_out, px, vec4(ovh_sanitize_rgb(refl), clamp(conf, 0.0, 1.0)));
     imageStore(water_meta_out, px, vec4(hit_dist_out, 0.0, 0.0, 0.0));
 }

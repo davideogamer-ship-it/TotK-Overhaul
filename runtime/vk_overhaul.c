@@ -12,8 +12,11 @@
 #include "cfg.h"
 #include "host.h"
 #include "vk_dlssg.h"
+#include "overhaul_color_pyr_spv.h"
 #include "overhaul_composite_spv.h"
 #include "overhaul_dof_spv.h"
+#include "overhaul_env_prefilter_spv.h"
+#include "overhaul_env_update_spv.h"
 #include "overhaul_gi_cache_spv.h"
 #include "overhaul_hiz_spv.h"
 #include "overhaul_local_exposure_spv.h"
@@ -37,6 +40,9 @@
 #define OVH_UBO_STRIDE    256u
 #define OVH_GI_CELL_SIZE  0.35f
 #define OVH_HIZ_MIPS      5u
+#define OVH_COLOR_MIPS    4u
+#define OVH_ENV_RES       64u
+#define OVH_ENV_MIPS      6u
 
 typedef struct {
     float cam_right[4];
@@ -72,6 +78,28 @@ typedef struct {
     uint32_t w, h;
     int initialized;
 } OvhHiZ;
+
+typedef struct {
+    VkImage img;
+    VkDeviceMemory mem;
+    VkImageView full_view;
+    VkImageView mip_view[OVH_COLOR_MIPS];
+    uint32_t w, h;
+    int initialized;
+} OvhColorPyr;
+
+typedef struct {
+    VkImage img;
+    VkDeviceMemory mem;
+    VkImageView cube_view;
+    VkImageView mip_cube_view[OVH_ENV_MIPS];
+    VkImageView mip_arr_view[OVH_ENV_MIPS];
+    uint32_t res;
+    int initialized;
+    volatile int clear_req;
+    int prev_depths;
+    int warm_frames;
+} OvhEnvCube;
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -163,17 +191,19 @@ static struct {
 
     int tried, ok, gbuf_logged;
     PFN_vkCmdPushDescriptorSetKHR push;
-    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis;
-    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis;
-    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis;
-    VkSampler samp_nearest, samp_linear;
+    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis, dsl_cpyr, dsl_env_upd, dsl_env_pre;
+    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis, lay_cpyr, lay_env_upd, lay_env_pre;
+    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis, pipe_cpyr, pipe_env_upd, pipe_env_pre;
+    VkSampler samp_nearest, samp_linear, samp_trilinear;
 
     OvhTarget ao_t;             // Half-res (Balanced) or Full-res (Ultra/Max) RGBA16F
     OvhTarget ao_hist_t[2];     // Full-res (W x H) RGBA16F ping-pong temporal XeGTAO+SSIL history
     OvhTarget vol_t;            // Quarter-res (W/4 x H/4) RGBA16F
-    OvhTarget ssr_raw_t;        // Half-res (W/2 x H/2) RGBA16F raw SSSR
+    OvhTarget ssr_raw_t;        // Half-res (W/2 x H/2) RGBA16F hit buffer (hit_uv, hit_dist, ray_pdf)
     OvhTarget ssr_hist_t[2];    // Half-res (W/2 x H/2) RGBA16F ping-pong temporal SSSR history
     OvhHiZ    hiz;              // 5-mip linear view-Z Min/Max pyramid (RG32F) for deterministic Water SSR
+    OvhColorPyr color_pyr;      // 4-mip Karis-filtered HDR color pyramid (RGBA16F) for Frostbite cone-mip SSR
+    OvhEnvCube  env_cube;       // 64x64x6 persistent HDR far-world/sky cubemap cache (RGBA16F)
     OvhTarget water_t;          // Full-res (W x H) RGBA16F raw Pre-DLAA Water SSR
     OvhTarget water_meta_t;     // Full-res (W x H) R16F signed hit distance for virtual-point reprojection
     OvhTarget water_hist_t[2];  // Full-res (W x H) RGBA16F ping-pong virtual-point temporal Water SSR history
@@ -436,7 +466,7 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.fog_strength = clampi(c.fog_strength, 0, 100);
     c.dof_strength = clampi(c.dof_strength, 0, 100);
     c.lod_bias_100 = clampi(c.lod_bias_100, -100, 0);
-    c.debug_view = clampi(c.debug_view, 0, 16);
+    c.debug_view = clampi(c.debug_view, 0, 17);
     c.ao_on = c.ao_on ? 1 : 0;
     c.ssil_on = c.ssil_on ? 1 : 0;
     c.gi_on = c.gi_on ? 1 : 0;
@@ -554,6 +584,7 @@ void vk_overhaul_reset_defaults(int save_ini) {
 
 void vk_overhaul_clear_gi_cache(void) {
     O.gi_clear_req = 1;
+    O.env_cube.clear_req = 1;
 }
 
 void vk_overhaul_run_test(void) {
@@ -930,6 +961,289 @@ static void init_hiz_layout_if_needed(VkCommandBuffer cb, OvhHiZ *h) {
     h->initialized = 1;
 }
 
+static void dispatch_hiz_lds(VkCommandBuffer cb, VkImageView d32_v, uint32_t full_w, uint32_t full_h, const VkDescriptorBufferInfo *bi_ubo) {
+    VkDescriptorImageInfo di_src = {O.samp_nearest, d32_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_m0  = {VK_NULL_HANDLE, O.hiz.mip_view[0], VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_m1  = {VK_NULL_HANDLE, O.hiz.mip_view[1], VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_m2  = {VK_NULL_HANDLE, O.hiz.mip_view[2], VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_m3  = {VK_NULL_HANDLE, O.hiz.mip_view[3], VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_m4  = {VK_NULL_HANDLE, O.hiz.mip_view[4], VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w_hz[7] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_src},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_m0},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_m1},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_m2},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_m3},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_m4},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = bi_ubo},
+    };
+    float pc_hz[16] = {(float)O.hiz.w, (float)O.hiz.h, (float)full_w, (float)full_h,
+                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
+    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 7, w_hz);
+    vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
+    vkCmdDispatch(cb, O.hiz.w / 16u, O.hiz.h / 16u, 1u);
+}
+
+static void destroy_color_pyr(VkDevice dev, OvhColorPyr *p) {
+    if (p->full_view) vkDestroyImageView(dev, p->full_view, NULL);
+    for (uint32_t m = 0; m < OVH_COLOR_MIPS; m++) {
+        if (p->mip_view[m]) vkDestroyImageView(dev, p->mip_view[m], NULL);
+    }
+    if (p->img) vkDestroyImage(dev, p->img, NULL);
+    if (p->mem) vkFreeMemory(dev, p->mem, NULL);
+    memset(p, 0, sizeof *p);
+}
+
+static int ensure_color_pyr(VkCtx *c, OvhColorPyr *p, uint32_t full_w, uint32_t full_h) {
+    uint32_t w0 = (full_w + 1u) / 2u;
+    uint32_t h0 = (full_h + 1u) / 2u;
+    if (w0 < 1u) w0 = 1u;
+    if (h0 < 1u) h0 = 1u;
+    if (p->img && p->w == w0 && p->h == h0) return 1;
+    if (p->img) {
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);
+        vk_queue_unlock();
+        destroy_color_pyr(c->device, p);
+    }
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent = {w0, h0, 1},
+        .mipLevels = OVH_COLOR_MIPS,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(c->device, &ici, NULL, &p->img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(c->device, p->img, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(c->phys, &mp);
+    uint32_t mem_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mem_idx = i;
+            break;
+        }
+    }
+    if (mem_idx == UINT32_MAX) { destroy_color_pyr(c->device, p); return 0; }
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mem_idx};
+    if (vkAllocateMemory(c->device, &mai, NULL, &p->mem) != VK_SUCCESS ||
+        vkBindImageMemory(c->device, p->img, p->mem, 0) != VK_SUCCESS) {
+        destroy_color_pyr(c->device, p);
+        return 0;
+    }
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = p->img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_COLOR_MIPS, 0, 1},
+    };
+    if (vkCreateImageView(c->device, &vci, NULL, &p->full_view) != VK_SUCCESS) {
+        destroy_color_pyr(c->device, p);
+        return 0;
+    }
+    for (uint32_t m = 0; m < OVH_COLOR_MIPS; m++) {
+        vci.subresourceRange.baseMipLevel = m;
+        vci.subresourceRange.levelCount = 1;
+        if (vkCreateImageView(c->device, &vci, NULL, &p->mip_view[m]) != VK_SUCCESS) {
+            destroy_color_pyr(c->device, p);
+            return 0;
+        }
+    }
+    p->w = w0;
+    p->h = h0;
+    p->initialized = 0;
+    rt_log("vk_overhaul: allocated DEVICE_LOCAL ColorPyr target %ux%u (%u mips)", w0, h0, OVH_COLOR_MIPS);
+    return 1;
+}
+
+static void init_color_pyr_layout_if_needed(VkCommandBuffer cb, OvhColorPyr *p) {
+    if (p->initialized) return;
+    VkImageMemoryBarrier2 ib = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+        .srcAccessMask = VK_ACCESS_2_NONE,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .image = p->img,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_COLOR_MIPS, 0, 1},
+    };
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+    vkCmdPipelineBarrier2(cb, &dep);
+    p->initialized = 1;
+}
+
+static void record_color_pyr(VkCommandBuffer cb, VkImageView src_view, uint32_t src_full_w, uint32_t src_full_h, float clamp_luma, uint32_t max_mips) {
+    init_color_pyr_layout_if_needed(cb, &O.color_pyr);
+    if (max_mips > OVH_COLOR_MIPS) max_mips = OVH_COLOR_MIPS;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_cpyr);
+    uint32_t src_w = src_full_w, src_h = src_full_h;
+    for (uint32_t m = 0; m < max_mips; m++) {
+        uint32_t dst_w = O.color_pyr.w >> m;
+        uint32_t dst_h = O.color_pyr.h >> m;
+        if (dst_w < 1u) dst_w = 1u;
+        if (dst_h < 1u) dst_h = 1u;
+        VkDescriptorImageInfo di_src = {O.samp_linear, (m == 0u) ? src_view : O.color_pyr.mip_view[m - 1u], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_dst = {VK_NULL_HANDLE, O.color_pyr.mip_view[m], VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w_cp[2] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_src},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_dst},
+        };
+        float pc_cp[16] = {(float)dst_w, (float)dst_h, 1.0f / (float)src_w, 1.0f / (float)src_h,
+                           (m == 0u) ? 0.0f : 1.0f, clamp_luma, 0.0f, 0.0f,
+                           0, 0, 0, 0, 0, 0, 0, 0};
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_cpyr, 0, 2, w_cp);
+        vkCmdPushConstants(cb, O.lay_cpyr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_cp, pc_cp);
+        vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
+        VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = O.color_pyr.img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1},
+        };
+        VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+        vkCmdPipelineBarrier2(cb, &dep);
+        src_w = dst_w;
+        src_h = dst_h;
+    }
+}
+
+static void destroy_env_cube(VkDevice dev, OvhEnvCube *e) {
+    if (e->cube_view) vkDestroyImageView(dev, e->cube_view, NULL);
+    for (uint32_t m = 0; m < OVH_ENV_MIPS; m++) {
+        if (e->mip_cube_view[m]) vkDestroyImageView(dev, e->mip_cube_view[m], NULL);
+        if (e->mip_arr_view[m]) vkDestroyImageView(dev, e->mip_arr_view[m], NULL);
+    }
+    if (e->img) vkDestroyImage(dev, e->img, NULL);
+    if (e->mem) vkFreeMemory(dev, e->mem, NULL);
+    memset(e, 0, sizeof *e);
+}
+
+static int ensure_env_cube(VkCtx *c, OvhEnvCube *e) {
+    if (e->img && e->res == OVH_ENV_RES) return 1;
+    if (e->img) {
+        vk_queue_lock();
+        vk_dlssg_device_wait_idle(c->device);
+        vk_queue_unlock();
+        destroy_env_cube(c->device, e);
+    }
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent = {OVH_ENV_RES, OVH_ENV_RES, 1},
+        .mipLevels = OVH_ENV_MIPS,
+        .arrayLayers = 6,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(c->device, &ici, NULL, &e->img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(c->device, e->img, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(c->phys, &mp);
+    uint32_t mem_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mem_idx = i;
+            break;
+        }
+    }
+    if (mem_idx == UINT32_MAX) { destroy_env_cube(c->device, e); return 0; }
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mem_idx};
+    if (vkAllocateMemory(c->device, &mai, NULL, &e->mem) != VK_SUCCESS ||
+        vkBindImageMemory(c->device, e->img, e->mem, 0) != VK_SUCCESS) {
+        destroy_env_cube(c->device, e);
+        return 0;
+    }
+    VkImageViewCreateInfo cv = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = e->img,
+        .viewType = VK_IMAGE_VIEW_TYPE_CUBE,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_ENV_MIPS, 0, 6},
+    };
+    if (vkCreateImageView(c->device, &cv, NULL, &e->cube_view) != VK_SUCCESS) {
+        destroy_env_cube(c->device, e);
+        return 0;
+    }
+    for (uint32_t m = 0; m < OVH_ENV_MIPS; m++) {
+        cv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+        cv.subresourceRange.baseMipLevel = m;
+        cv.subresourceRange.levelCount = 1;
+        VkImageViewCreateInfo av = cv;
+        av.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        if (vkCreateImageView(c->device, &cv, NULL, &e->mip_cube_view[m]) != VK_SUCCESS ||
+            vkCreateImageView(c->device, &av, NULL, &e->mip_arr_view[m]) != VK_SUCCESS) {
+            destroy_env_cube(c->device, e);
+            return 0;
+        }
+    }
+    e->res = OVH_ENV_RES;
+    e->initialized = 0;
+    e->clear_req = 1;
+    rt_log("vk_overhaul: allocated DEVICE_LOCAL EnvCube target %ux%ux6 (%u mips)", OVH_ENV_RES, OVH_ENV_RES, OVH_ENV_MIPS);
+    return 1;
+}
+
+static void clear_env_cube_if_needed(VkCommandBuffer cb, OvhEnvCube *e, int cur_depths, const char *reason) {
+    int need = (!e->initialized || e->clear_req || (e->initialized && cur_depths != e->prev_depths));
+    if (!need) return;
+    VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_ENV_MIPS, 0, 6};
+    VkImageMemoryBarrier2 ib0 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = e->initialized ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_NONE,
+        .srcAccessMask = e->initialized ? (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) : VK_ACCESS_2_NONE,
+        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .oldLayout = e->initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .image = e->img,
+        .subresourceRange = rng,
+    };
+    VkDependencyInfo dep0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib0};
+    vkCmdPipelineBarrier2(cb, &dep0);
+    VkClearColorValue zero = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    vkCmdClearColorImage(cb, e->img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    VkImageMemoryBarrier2 ib1 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .image = e->img,
+        .subresourceRange = rng,
+    };
+    VkDependencyInfo dep1 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib1};
+    vkCmdPipelineBarrier2(cb, &dep1);
+    e->initialized = 1;
+    e->clear_req = 0;
+    e->prev_depths = cur_depths;
+    e->warm_frames = 0;
+    rt_log("vk_overhaul: cleared EnvCube (%s, depths=%d)", reason ? reason : "refresh", cur_depths);
+}
+
 static float znear_from_proj(const float proj_z[4], const float proj_w[4]) {
     double den0 = -1.0 * (double)proj_w[2] - (double)proj_z[2];
     double den1 =  1.0 * (double)proj_w[2] - (double)proj_z[2];
@@ -993,8 +1307,11 @@ static int init_overhaul(VkCtx *c) {
     VkSamplerCreateInfo sl = sn;
     sl.magFilter = VK_FILTER_LINEAR;
     sl.minFilter = VK_FILTER_LINEAR;
+    VkSamplerCreateInfo st = sl;
+    st.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     if (vkCreateSampler(c->device, &sn, NULL, &O.samp_nearest) != VK_SUCCESS ||
-        vkCreateSampler(c->device, &sl, NULL, &O.samp_linear) != VK_SUCCESS) return 0;
+        vkCreateSampler(c->device, &sl, NULL, &O.samp_linear) != VK_SUCCESS ||
+        vkCreateSampler(c->device, &st, NULL, &O.samp_trilinear) != VK_SUCCESS) return 0;
 
     if (!create_buffer_mem(c, OVH_GI_BYTES,
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1019,12 +1336,12 @@ static int init_overhaul(VkCtx *c) {
     static const OvhPipeDef kPipes[] = {
         {"SSIBUSSSS",    overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
         {"SSIBU",        overhaul_volumetric_spv,   sizeof overhaul_volumetric_spv,   &O.dsl_vol,        &O.lay_vol,        &O.pipe_vol},
-        {"SISSSSSSBUSSI", overhaul_composite_spv,   sizeof overhaul_composite_spv,    &O.dsl_comp,       &O.lay_comp,       &O.pipe_comp},
+        {"SISSSSSSBUSSIS", overhaul_composite_spv,  sizeof overhaul_composite_spv,    &O.dsl_comp,       &O.lay_comp,       &O.pipe_comp},
         {"SSBUSS",       overhaul_gi_cache_spv,     sizeof overhaul_gi_cache_spv,     &O.dsl_gi,         &O.lay_gi,         &O.pipe_gi},
         {"SSSSIBUSS",    overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
-        {"SSISSU",       overhaul_sssr_resolve_spv, sizeof overhaul_sssr_resolve_spv, &O.dsl_ssr_res,    &O.lay_ssr_res,    &O.pipe_ssr_res},
-        {"SIU",          overhaul_hiz_spv,          sizeof overhaul_hiz_spv,          &O.dsl_hiz,        &O.lay_hiz,        &O.pipe_hiz},
-        {"SSSSSIBUSI",  overhaul_water_ssr_spv,    sizeof overhaul_water_ssr_spv,    &O.dsl_water_ssr,  &O.lay_water_ssr,  &O.pipe_water_ssr},
+        {"SSISSUSSBSS",  overhaul_sssr_resolve_spv, sizeof overhaul_sssr_resolve_spv, &O.dsl_ssr_res,    &O.lay_ssr_res,    &O.pipe_ssr_res},
+        {"SIIIIIU",      overhaul_hiz_spv,          sizeof overhaul_hiz_spv,          &O.dsl_hiz,        &O.lay_hiz,        &O.pipe_hiz},
+        {"SSSSSIBUSIS",  overhaul_water_ssr_spv,    sizeof overhaul_water_ssr_spv,    &O.dsl_water_ssr,  &O.lay_water_ssr,  &O.pipe_water_ssr},
         {"SSSISSSU",     overhaul_water_resolve_spv, sizeof overhaul_water_resolve_spv, &O.dsl_water_res, &O.lay_water_res, &O.pipe_water_res},
         {"SSSSSIUIS",    overhaul_water_apply_spv,  sizeof overhaul_water_apply_spv,  &O.dsl_water_apply, &O.lay_water_apply, &O.pipe_water_apply},
         {"SISSS",        overhaul_dof_spv,          sizeof overhaul_dof_spv,          &O.dsl_dof,        &O.lay_dof,        &O.pipe_dof},
@@ -1032,6 +1349,9 @@ static int init_overhaul(VkCtx *c) {
         {"SSSSSSIUBS",  overhaul_vfx_apply_spv,    sizeof overhaul_vfx_apply_spv,    &O.dsl_vfx_apply,  &O.lay_vfx_apply,  &O.pipe_vfx_apply},
         {"SI",          overhaul_local_exposure_spv, sizeof overhaul_local_exposure_spv, &O.dsl_lexp,    &O.lay_lexp,       &O.pipe_lexp},
         {"SSSSUI",      overhaul_vis_spv,          sizeof overhaul_vis_spv,          &O.dsl_vis,     &O.lay_vis,      &O.pipe_vis},   // UBO@4 (GiCam), image@5 -- was SSSSIU (swap drift, checker-caught)
+        {"SI",          overhaul_color_pyr_spv,    sizeof overhaul_color_pyr_spv,    &O.dsl_cpyr,    &O.lay_cpyr,     &O.pipe_cpyr},
+        {"SSSIU",       overhaul_env_update_spv,   sizeof overhaul_env_update_spv,   &O.dsl_env_upd, &O.lay_env_upd,  &O.pipe_env_upd},
+        {"SI",          overhaul_env_prefilter_spv, sizeof overhaul_env_prefilter_spv, &O.dsl_env_pre, &O.lay_env_pre, &O.pipe_env_pre},
     };
     int pipes_ok = 1;
     for (size_t pi = 0; pi < sizeof kPipes / sizeof kPipes[0] && pipes_ok; pi++) {
@@ -1445,60 +1765,48 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             };
             VkDependencyInfo dep_hz0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_hz0};
             vkCmdPipelineBarrier2(cb, &dep_hz0);
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
-            uint32_t src_w = j->scene.width, src_h = j->scene.height;
-            for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
-                uint32_t dst_w = O.hiz.w >> m;
-                uint32_t dst_h = O.hiz.h >> m;
-                if (dst_w < 1u) dst_w = 1u;
-                if (dst_h < 1u) dst_h = 1u;
-                VkDescriptorImageInfo di_hsrc = {O.samp_nearest, (m == 0u) ? d32_v : O.hiz.mip_view[m - 1u], VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo di_hdst = {VK_NULL_HANDLE, O.hiz.mip_view[m], VK_IMAGE_LAYOUT_GENERAL};
-                VkWriteDescriptorSet w_hz[3] = {
-                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hsrc},
-                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_hdst},
-                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+            dispatch_hiz_lds(cb, d32_v, j->scene.width, j->scene.height, &bi_ubo);
+            if (want_vis) {
+                // Vis runs fully concurrently with the fused LDS Hi-Z dispatch (disjoint outputs).
+                VkDescriptorImageInfo di_vis_w0 = {VK_NULL_HANDLE, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo di_g0e = {O.samp_nearest, gbuf0_v ? gbuf0_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo di_g3e = {O.samp_nearest, gbuf3_v ? gbuf3_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo di_sune = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+                float pc_vise[16] = {
+                    j->pc[0], j->pc[1], j->pc[2], 0.0f,
+                    sun_v ? 1.0f : 0.0f, (float)cfg.vis_contact * 0.01f, phase, 0.0f,
+                    (float)j->scene.width, (float)j->scene.height, 1.0f / (float)j->scene.width, 1.0f / (float)j->scene.height,
+                    j->pc[4], j->pc[5], j->pc[6], 0.0f,
                 };
-                float pc_hz[16] = {(float)dst_w, (float)dst_h, (float)src_w, (float)src_h,
-                                   (m == 0u) ? 0.0f : 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-                rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 3, w_hz);
-                vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
-                vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
-                if (m == 0u && want_vis) {
-                    // Vis early dispatch: vis reads only depth/G-buffer/sun
-                    // (all ready), so it runs concurrently with Hi-Z mips 1-4
-                    // and the mip barriers below order its writes before the
-                    // Pass 1A readers -- saving one full pipeline drain/frame.
-                    VkDescriptorImageInfo di_vis_w0 = {VK_NULL_HANDLE, O.vis_t.view, VK_IMAGE_LAYOUT_GENERAL};
-                    VkDescriptorImageInfo di_g0e = {O.samp_nearest, gbuf0_v ? gbuf0_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
-                    VkDescriptorImageInfo di_g3e = {O.samp_nearest, gbuf3_v ? gbuf3_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
-                    VkDescriptorImageInfo di_sune = {O.samp_linear, sun_v ? sun_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
-                    float pc_vise[16] = {
-                        j->pc[0], j->pc[1], j->pc[2], 0.0f,
-                        sun_v ? 1.0f : 0.0f, (float)cfg.vis_contact * 0.01f, phase, 0.0f,
-                        (float)j->scene.width, (float)j->scene.height, 1.0f / (float)j->scene.width, 1.0f / (float)j->scene.height,
-                        j->pc[4], j->pc[5], j->pc[6], 0.0f,
-                    };
-                    VkWriteDescriptorSet w_vise[6] = {
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sune},
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3e},
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0e},
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
-                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_vis_w0},
-                    };
-                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_vis);
-                    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vis, 0, 6, w_vise);
-                    vkCmdPushConstants(cb, O.lay_vis, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_vise, pc_vise);
-                    vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
-                    vis_dispatched = 1;
-                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
-                }
-                // Image-scoped barrier (was global): only this mip's writes
-                // feed the next mip's reads. Global barriers flush all
-                // caches GPU-wide (Khronos sync guidance); a single-image
-                // dependency needs only that image's flush/invalidate.
-                VkImageMemoryBarrier2 ib_hz = {
+                VkWriteDescriptorSet w_vise[6] = {
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sune},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3e},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0e},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_vis_w0},
+                };
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_vis);
+                rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vis, 0, 6, w_vise);
+                vkCmdPushConstants(cb, O.lay_vis, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_vise, pc_vise);
+                vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
+                vis_dispatched = 1;
+            }
+            VkImageMemoryBarrier2 ib_hiz_vis[2];
+            uint32_t n_ib = 0;
+            ib_hiz_vis[n_ib++] = (VkImageMemoryBarrier2){
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .image = O.hiz.img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_HIZ_MIPS, 0, 1},
+            };
+            if (vis_dispatched) {
+                ib_hiz_vis[n_ib++] = (VkImageMemoryBarrier2){
                     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1506,14 +1814,12 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
                     .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                     .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
                     .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .image = O.hiz.img,
-                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1},
+                    .image = O.vis_t.img,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
                 };
-                VkDependencyInfo dep_hz = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_hz};
-                vkCmdPipelineBarrier2(cb, &dep_hz);
-                src_w = dst_w;
-                src_h = dst_h;
             }
+            VkDependencyInfo dep_hz = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = n_ib, .pImageMemoryBarriers = ib_hiz_vis};
+            vkCmdPipelineBarrier2(cb, &dep_hz);
             hiz_has = 1.0f;
         }
     }
@@ -1675,26 +1981,57 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     int prev_hist = cur_hist ^ 1;
     int need_mid2 = 0;
 
-    // --- Pass 1D: Half-Res Spatial-Temporal SSSR Denoiser (Reinhard variance clamping) ---
-    if (want_ssr) {
+    int env_ok = ensure_env_cube(c, &O.env_cube);
+    int cur_depths = (cam_valid && u->cam_pos[1] < -120.0f) ? 1 : 0;
+    int is_outdoor = cur_depths ? 0 : 1;
+    if (clear_reason && env_ok) O.env_cube.clear_req = 1;
+    if (env_ok) clear_env_cube_if_needed(cb, &O.env_cube, cur_depths, clear_reason ? clear_reason : (cur_depths != O.env_cube.prev_depths ? "depths" : "init"));
+    if (!env_ok) want_ssr = 0; // samplerCube descriptor requires a valid cube view
+
+    // Prefiltered HDR color pyramid (opaque scene) for Frostbite cone-mip SSSR.
+    int want_cpyr = want_ssr && O.pipe_cpyr && ensure_color_pyr(c, &O.color_pyr, j->scene.width, j->scene.height);
+    if (want_cpyr) {
+        if (!want_hiz) {
+            VkMemoryBarrier2 mb_cp0 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            };
+            VkDependencyInfo dep_cp0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_cp0};
+            vkCmdPipelineBarrier2(cb, &dep_cp0);
+        }
+        record_color_pyr(cb, scene_v, j->scene.width, j->scene.height, 8.0f, OVH_COLOR_MIPS);
+    }
+    VkDescriptorImageInfo di_cpyr_tri = {O.samp_trilinear, (want_cpyr && O.color_pyr.full_view) ? O.color_pyr.full_view : scene_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo di_env_tri = {O.samp_trilinear, env_ok ? O.env_cube.cube_view : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+
+    // --- Pass 1D: Half-Res Frostbite Ratio-Estimator SSSR Resolve + Multi-Step GI + EnvCube Fallback ---
+    if (want_ssr && env_ok) {
         float pc_res[16] = {
             (float)ssr_w, (float)ssr_h, 1.0f / (float)ssr_w, 1.0f / (float)ssr_h,
-            (float)j->scene.width, (float)j->scene.height, 0.0f, 0.0f,
-            0, 0, 0, 0, 0, 0, 0, 0,
+            (float)j->scene.width, (float)j->scene.height, phase, env_ok ? 1.0f : 0.0f,
+            (float)is_outdoor, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0,
         };
         VkDescriptorImageInfo di_ssr_raw = {O.samp_nearest, O.ssr_raw_t.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo di_ssr_prev = {O.samp_linear, O.ssr_hist_t[prev_hist].view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo di_ssr_out = {VK_NULL_HANDLE, O.ssr_hist_t[cur_hist].view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w_res[6] = {
+        VkWriteDescriptorSet w_res[11] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_raw},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_prev},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ssr_out},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_cpyr_tri},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_env_tri},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_ssr_res);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr_res, 0, 6, w_res);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_ssr_res, 0, 11, w_res);
         vkCmdPushConstants(cb, O.lay_ssr_res, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_res, pc_res);
         vkCmdDispatch(cb, (ssr_w + 7) / 8, (ssr_h + 7) / 8, 1);
         need_mid2 = 1;
@@ -1744,25 +2081,28 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     VkDescriptorImageInfo di_ssr_r = {O.samp_linear, O.ssr_hist_t[cur_hist].view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_ao_hist_in = {O.samp_linear, O.ao_hist_t[prev_ao_hist].view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo di_ao_hist_out = {VK_NULL_HANDLE, O.ao_hist_t[cur_ao_hist].view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet w_comp[13] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_scene_rw},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_r},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_vol_r},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g1},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_r},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_hist_in},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_hist_out},
-    };
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_comp);
-    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_comp, 0, 13, w_comp);
-    vkCmdPushConstants(cb, O.lay_comp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_comp, pc_comp);
-    vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
+    if (env_ok) {
+        VkWriteDescriptorSet w_comp[14] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_scene_rw},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_vol_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g1},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ssr_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ao_hist_in},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_ao_hist_out},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 13, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_env_tri},
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_comp);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_comp, 0, 14, w_comp);
+        vkCmdPushConstants(cb, O.lay_comp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_comp, pc_comp);
+        vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
+    }
 
     if (cam_valid) {
         memcpy(O.prev_cam_vp, cur_vp, sizeof O.prev_cam_vp);
@@ -1929,42 +2269,20 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         // snapshot-mismatch flicker. A perf dedup guard here (8b28ea5) was
         // reverted for exactly this reason; do not re-add it without proving
         // both hooks read the identical depth image this frame.
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_hiz);
-        uint32_t src_w = w, src_h = h;
-        for (uint32_t m = 0; m < OVH_HIZ_MIPS; m++) {
-            uint32_t dst_w = O.hiz.w >> m;
-            uint32_t dst_h = O.hiz.h >> m;
-            if (dst_w < 1u) dst_w = 1u;
-            if (dst_h < 1u) dst_h = 1u;
-            VkDescriptorImageInfo di_hsrc = {O.samp_nearest, (m == 0u) ? depth_v : O.hiz.mip_view[m - 1u], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo di_hdst = {VK_NULL_HANDLE, O.hiz.mip_view[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w_hz[3] = {
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hsrc},
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_hdst},
-                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
-            };
-            float pc_hz[16] = {(float)dst_w, (float)dst_h, (float)src_w, (float)src_h,
-                               (m == 0u) ? 0.0f : 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-            rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_hiz, 0, 3, w_hz);
-            vkCmdPushConstants(cb, O.lay_hiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_hz, pc_hz);
-            vkCmdDispatch(cb, (dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
-            // Image-scoped mip barrier (matches the main-hook build).
-            VkImageMemoryBarrier2 ib_hw = {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .image = O.hiz.img,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1},
-            };
-            VkDependencyInfo dep_hw = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_hw};
-            vkCmdPipelineBarrier2(cb, &dep_hw);
-            src_w = dst_w;
-            src_h = dst_h;
-        }
+        dispatch_hiz_lds(cb, depth_v, w, h, &bi_ubo);
+        VkImageMemoryBarrier2 ib_hw = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .image = O.hiz.img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, OVH_HIZ_MIPS, 0, 1},
+        };
+        VkDependencyInfo dep_hw = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_hw};
+        vkCmdPipelineBarrier2(cb, &dep_hw);
 
         uint64_t now_ns = plat_now_ns();
         if (!O.t0_ns) O.t0_ns = now_ns;
@@ -1972,27 +2290,109 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         float j_uv_x = jx / (float)w;
         float j_uv_y = jy / (float)h;
 
+        // Update persistent far-world/sky HDR cubemap cache (throttled after initial warmup).
+        int w_env_ok = O.pipe_env_upd && O.pipe_env_pre && ensure_env_cube(c, &O.env_cube);
+        int w_depths = (wu->meta[1] != 0u && wu->cam_pos[1] < -120.0f) ? 1 : 0;
+        int w_outdoor = w_depths ? 0 : 1;
+        if (w_env_ok) {
+            clear_env_cube_if_needed(cb, &O.env_cube, w_depths, (w_depths != O.env_cube.prev_depths) ? "depths" : "init");
+            int run_update = (O.env_cube.warm_frames < 12) || ((O.frame_idx & 1u) == 0u);
+            if (run_update) {
+                uint32_t e_stride = 8u;
+                uint32_t e_gw = (w + e_stride - 1u) / e_stride;
+                uint32_t e_gh = (h + e_stride - 1u) / e_stride;
+                VkDescriptorImageInfo di_env_m0 = {VK_NULL_HANDLE, O.env_cube.mip_arr_view[0], VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo di_sc_env = {O.samp_nearest, scene_v, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet w_eu[5] = {
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_d32},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_lin},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sc_env},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_env_m0},
+                    {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+                };
+                float pc_eu[16] = {(float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
+                                   (float)e_gw, (float)e_gh, (float)OVH_ENV_RES, (float)((O.frame_idx >> 1u) & 63u),
+                                   j_uv_x, j_uv_y, 0.12f, (float)w_outdoor,
+                                   (float)e_stride, w_outdoor ? 120.0f : 75.0f, 6.0f, 0.0f};
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_env_upd);
+                rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_env_upd, 0, 5, w_eu);
+                vkCmdPushConstants(cb, O.lay_env_upd, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_eu, pc_eu);
+                vkCmdDispatch(cb, (e_gw + 7u) / 8u, (e_gh + 7u) / 8u, 1u);
 
-        float pc_ws[16] = {(float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
-                           (float)w, (float)h, (float)(O.frame_idx & 63u), 0.0f,
-                           j_uv_x, j_uv_y, wave_t, 0.0f,
-                           (float)O.hiz.w, (float)O.hiz.h, -1.0f, 0.0f};
-        VkWriteDescriptorSet w_ws[10] = {
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_d32},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_lin},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sc_s},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_w_out},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_wm_out},
-        };
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_water_ssr);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_water_ssr, 0, 10, w_ws);
-        vkCmdPushConstants(cb, O.lay_water_ssr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ws, pc_ws);
-        vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+                VkImageMemoryBarrier2 ib_em0 = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .image = O.env_cube.img,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6},
+                };
+                VkDependencyInfo dep_em0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_em0};
+                vkCmdPipelineBarrier2(cb, &dep_em0);
+            }
+
+            int run_prefilter = (O.env_cube.warm_frames < 12) || ((O.frame_idx & 7u) == 0u);
+            if (O.env_cube.warm_frames < 12) O.env_cube.warm_frames++;
+            if (run_prefilter) {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_env_pre);
+                for (uint32_t m = 1; m < OVH_ENV_MIPS; m++) {
+                    uint32_t dst_res = OVH_ENV_RES >> m;
+                    if (dst_res < 1u) dst_res = 1u;
+                    VkDescriptorImageInfo di_esrc = {O.samp_trilinear, O.env_cube.mip_cube_view[m - 1u], VK_IMAGE_LAYOUT_GENERAL};
+                    VkDescriptorImageInfo di_edst = {VK_NULL_HANDLE, O.env_cube.mip_arr_view[m], VK_IMAGE_LAYOUT_GENERAL};
+                    VkWriteDescriptorSet w_ep[2] = {
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_esrc},
+                        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_edst},
+                    };
+                    float pc_ep[16] = {(float)dst_res, (float)dst_res, (float)m / (float)(OVH_ENV_MIPS - 1u), 0.0f,
+                                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_env_pre, 0, 2, w_ep);
+                    vkCmdPushConstants(cb, O.lay_env_pre, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ep, pc_ep);
+                    vkCmdDispatch(cb, (dst_res + 7u) / 8u, (dst_res + 7u) / 8u, 6u);
+                    VkImageMemoryBarrier2 ib_em = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .image = O.env_cube.img,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 6},
+                    };
+                    VkDependencyInfo dep_em = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib_em};
+                    vkCmdPipelineBarrier2(cb, &dep_em);
+                }
+            }
+        }
+
+        if (w_env_ok) {
+            VkDescriptorImageInfo di_env_w = {O.samp_trilinear, O.env_cube.cube_view, VK_IMAGE_LAYOUT_GENERAL};
+            float pc_ws[16] = {(float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
+                               (float)w, (float)h, (float)(O.frame_idx & 63u), 0.0f,
+                               j_uv_x, j_uv_y, wave_t, 0.0f,
+                               (float)O.hiz.w, (float)O.hiz.h, 1.0f, (float)w_outdoor};
+            VkWriteDescriptorSet w_ws[11] = {
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_d32},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_lin},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sc_s},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g3},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_g0},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_w_out},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_hiz_full},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_wm_out},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_env_w},
+            };
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_water_ssr);
+            rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_water_ssr, 0, 11, w_ws);
+            vkCmdPushConstants(cb, O.lay_water_ssr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_ws, pc_ws);
+            vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+        }
 
         vkCmdPipelineBarrier2(cb, &dep);
 
@@ -2017,7 +2417,7 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
         vkCmdPipelineBarrier2(cb, &dep);
 
         float pc_wa[16] = {(float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h,
-                           dlss_mask_v ? 1.0f : 0.0f, j_uv_x, j_uv_y, 0.0f, 0, 0, 0, 0, 0, 0, 0, 0};
+                           dlss_mask_v ? 1.0f : 0.0f, j_uv_x, j_uv_y, wave_t, 0, 0, 0, 0, 0, 0, 0, 0};
         VkDescriptorImageInfo di_dmask = {VK_NULL_HANDLE, dlss_mask_v ? dlss_mask_v : O.dummy_r8.view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w_wa[9] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_d32},
@@ -2340,6 +2740,8 @@ void vk_overhaul_release(void) {
     destroy_target(c->device, &O.ssr_hist_t[0]);
     destroy_target(c->device, &O.ssr_hist_t[1]);
     destroy_hiz(c->device, &O.hiz);
+    destroy_color_pyr(c->device, &O.color_pyr);
+    destroy_env_cube(c->device, &O.env_cube);
     destroy_target(c->device, &O.water_t);
     destroy_target(c->device, &O.water_meta_t);
     destroy_target(c->device, &O.water_hist_t[0]);
@@ -2376,6 +2778,9 @@ void vk_overhaul_release(void) {
     if (O.pipe_vfx_apply) vkDestroyPipeline(c->device, O.pipe_vfx_apply, NULL);
     if (O.pipe_lexp) vkDestroyPipeline(c->device, O.pipe_lexp, NULL);
     if (O.pipe_vis) vkDestroyPipeline(c->device, O.pipe_vis, NULL);
+    if (O.pipe_cpyr) vkDestroyPipeline(c->device, O.pipe_cpyr, NULL);
+    if (O.pipe_env_upd) vkDestroyPipeline(c->device, O.pipe_env_upd, NULL);
+    if (O.pipe_env_pre) vkDestroyPipeline(c->device, O.pipe_env_pre, NULL);
     if (O.lay_ao) vkDestroyPipelineLayout(c->device, O.lay_ao, NULL);
     if (O.lay_vol) vkDestroyPipelineLayout(c->device, O.lay_vol, NULL);
     if (O.lay_comp) vkDestroyPipelineLayout(c->device, O.lay_comp, NULL);
@@ -2391,6 +2796,9 @@ void vk_overhaul_release(void) {
     if (O.lay_vfx_apply) vkDestroyPipelineLayout(c->device, O.lay_vfx_apply, NULL);
     if (O.lay_lexp) vkDestroyPipelineLayout(c->device, O.lay_lexp, NULL);
     if (O.lay_vis) vkDestroyPipelineLayout(c->device, O.lay_vis, NULL);
+    if (O.lay_cpyr) vkDestroyPipelineLayout(c->device, O.lay_cpyr, NULL);
+    if (O.lay_env_upd) vkDestroyPipelineLayout(c->device, O.lay_env_upd, NULL);
+    if (O.lay_env_pre) vkDestroyPipelineLayout(c->device, O.lay_env_pre, NULL);
     if (O.dsl_ao) vkDestroyDescriptorSetLayout(c->device, O.dsl_ao, NULL);
     if (O.dsl_vol) vkDestroyDescriptorSetLayout(c->device, O.dsl_vol, NULL);
     if (O.dsl_comp) vkDestroyDescriptorSetLayout(c->device, O.dsl_comp, NULL);
@@ -2406,16 +2814,20 @@ void vk_overhaul_release(void) {
     if (O.dsl_vfx_apply) vkDestroyDescriptorSetLayout(c->device, O.dsl_vfx_apply, NULL);
     if (O.dsl_lexp) vkDestroyDescriptorSetLayout(c->device, O.dsl_lexp, NULL);
     if (O.dsl_vis) vkDestroyDescriptorSetLayout(c->device, O.dsl_vis, NULL);
+    if (O.dsl_cpyr) vkDestroyDescriptorSetLayout(c->device, O.dsl_cpyr, NULL);
+    if (O.dsl_env_upd) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_upd, NULL);
+    if (O.dsl_env_pre) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_pre, NULL);
     if (O.samp_nearest) vkDestroySampler(c->device, O.samp_nearest, NULL);
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
+    if (O.samp_trilinear) vkDestroySampler(c->device, O.samp_trilinear, NULL);
     O.tried = O.ok = O.q_primed = O.gi_initialized = O.prev_cam_valid = O.prev_vp_valid = O.prev_water_vp_valid = O.frame_ready = 0;
     O.ubo_slot = O.frame_ubo_slot = 0;   // ring phase restarts with the recreated UBO
     O.qpool = VK_NULL_HANDLE;
     O.qpool2 = VK_NULL_HANDLE;
     O.qring = VK_NULL_HANDLE;
     O.q2_w_primed = O.q2_v_primed = O.q2_l_primed = 0;
-    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = VK_NULL_HANDLE;
-    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = VK_NULL_HANDLE;
-    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = VK_NULL_HANDLE;
-    O.samp_nearest = O.samp_linear = VK_NULL_HANDLE;
+    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = O.pipe_cpyr = O.pipe_env_upd = O.pipe_env_pre = VK_NULL_HANDLE;
+    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = O.lay_cpyr = O.lay_env_upd = O.lay_env_pre = VK_NULL_HANDLE;
+    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = O.dsl_cpyr = O.dsl_env_upd = O.dsl_env_pre = VK_NULL_HANDLE;
+    O.samp_nearest = O.samp_linear = O.samp_trilinear = VK_NULL_HANDLE;
 }

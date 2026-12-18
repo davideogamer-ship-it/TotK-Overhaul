@@ -22,10 +22,22 @@ layout(binding = 8) uniform sampler2D water_meta_in;
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
-    vec4 pad1;  // x: has_dlss_mask (0 or 1), y: jitter_uv.x, z: jitter_uv.y, w: 0
+    vec4 pad1;  // x: has_dlss_mask (0 or 1), y: jitter_uv.x, z: jitter_uv.y, w: wave_t_sec
     vec4 pad2;
     vec4 pad3;
 } pc;
+
+// 3-octave incommensurate world-space capillary ripple slope (breaks flat mirror look post-trace
+// with zero ray-march bounce or camera-wobble).
+vec2 capillary_ripple_xz(vec2 xz, float t) {
+    float p1 = dot(xz, vec2(0.85, 0.47)) + t * 1.15;
+    float p2 = dot(xz, vec2(-0.63, 1.31)) - t * 1.48;
+    float p3 = dot(xz, vec2(1.65, -1.37)) + t * 1.95;
+    vec2 g = vec2(0.85, 0.47) * cos(p1) * 0.50
+           + vec2(-0.63, 1.31) * cos(p2) * 0.32
+           + vec2(1.65, -1.37) * cos(p3) * 0.18;
+    return g * 0.58;
+}
 
 vec3 view_pos(vec2 uv, float z) {
     vec2 u = uv - pc.pad1.yz;
@@ -107,42 +119,28 @@ void main() {
     vec3 v = normalize(-p);
 
     float blend_w = 0.0;
-    if (gi_ubo.p5_extra.x > 0.001 && w_conf > 0.001) {
-        vec3 nV = normalize(vec3(gi_ubo.cam_right.y, gi_ubo.cam_up.y, gi_ubo.cam_back.y));
-        float ndotv = clamp(dot(nV, v), 0.02, 1.0);
-        // Physical water Schlick Fresnel (IOR = 1.333 -> F0 = 0.0204) + smooth 8..45 mm shoreline meniscus fade
-        float fresnel = 0.0204 + 0.9796 * pow(1.0 - ndotv, 5.0);
-        float shore_fade = is_trans_water ? smoothstep(0.008, 0.045, z_opaque - z_scene) : 1.0;
-        blend_w = clamp(fresnel * 1.15 + 0.06, 0.06, 0.90) * gi_ubo.p5_extra.x * w_conf * (1.0 - foam_mask * 0.85) * shore_fade;
-    }
-
+    float meta_x = texelFetch(water_meta_in, px, 0).x;
     // Surgical DLAA reactive mask: strictly Link's moving reflection and bright white splash foam only
-    // (never reset DLAA history across the whole lake on camera movement; water_resolve handles temporal stability)
+    // (evaluated BEFORE post-trace ripple distortion so B8 character tracking stays exact!).
+    bool hit_is_char = (meta_x < -0.01) || wr_is_char || just_vacated;
     if (pc.pad1.x > 0.5) {
         float refl_reactive = 0.0;
         {
-            float meta_x = texelFetch(water_meta_in, px, 0).x;
-            bool hit_is_char = (meta_x < -0.01) || wr_is_char || just_vacated;
-            if (!hit_is_char) {
-                // Unconditional 3x3 dilation (even over static cliff/tree reflections):
-                // covers 1-px character/sword edges; fast >1px/frame swings/jumps are
-                // handled by just_vacated from water_resolve regardless of speed.
-                for (int dy = -1; dy <= 1 && !hit_is_char; dy++) {
+            bool mc = hit_is_char;
+            if (!mc) {
+                for (int dy = -1; dy <= 1 && !mc; dy++) {
                     for (int dx = -1; dx <= 1; dx++) {
                         if (dx == 0 && dy == 0) continue;
                         if (texelFetch(water_meta_in, clamp(px + ivec2(dx, dy), ivec2(0), full_max), 0).x < -0.01) {
-                            hit_is_char = true;
+                            mc = true;
                             break;
                         }
                     }
                 }
             }
-            if (hit_is_char) refl_reactive = 1.0;
+            if (mc) refl_reactive = 1.0;
         }
         float prev_m = imageLoad(dlss_mask, px).r;
-        // If dlaa_mv.comp already marked this water pixel (was == 1: Link's foreground
-        // sword/shield/body just uncovered it), boost from char_bias (0.65) to 0.95 so
-        // DLSS/DLAA flushes the previous frame's sword/body color immediately.
         if (prev_m > 0.05) refl_reactive = max(refl_reactive, 1.0);
         float reactive = max(refl_reactive, foam_mask * 0.90);
         if (reactive > prev_m && reactive > 0.05) {
@@ -150,8 +148,58 @@ void main() {
         }
     }
 
+    if (gi_ubo.p5_extra.x > 0.001 && w_conf > 0.001) {
+        vec3 nV = normalize(vec3(gi_ubo.cam_right.y, gi_ubo.cam_up.y, gi_ubo.cam_back.y));
+        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+        float depth_delta = is_trans_water ? max(z_opaque - z_scene, 0.0) : 10.0;
+        float shore_calm = is_trans_water ? smoothstep(0.03, 0.25, depth_delta) : 1.0;
+        float dist_fade = 1.0 - smoothstep(14.0, 95.0, z_w);
+        float ripple_amp = 0.018 * dist_fade * shore_calm * (1.0 - foam_mask * 0.90);
+        vec2 slope = capillary_ripple_xz(wPos.xz, pc.pad1.w) * ripple_amp;
+        vec3 n_rip_w = normalize(vec3(-slope.x, 1.0, -slope.y));
+        vec3 n_rip_v = normalize(vec3(dot(n_rip_w, gi_ubo.cam_right.xyz),
+                                      dot(n_rip_w, gi_ubo.cam_up.xyz),
+                                      dot(n_rip_w, gi_ubo.cam_back.xyz)));
+
+        // Gentle post-trace capillary UV distortion (static reflections only; manual 4-tap filter respects 3-state alpha!).
+        if (!hit_is_char && dist_fade > 0.01 && shore_calm > 0.01) {
+            float dist_scale = clamp(abs(meta_x) / 16.0, 0.12, 1.0);
+            vec3 s_w = vec3(slope.x, 0.0, slope.y);
+            vec2 s_scr = vec2(dot(s_w, gi_ubo.cam_right.xyz), -dot(s_w, gi_ubo.cam_up.xyz));
+            vec2 duv_px = clamp(s_scr * (28.0 * dist_scale), vec2(-1.75), vec2(1.75));
+            vec2 fcoord = vec2(px) + duv_px;
+            ivec2 bpx = ivec2(floor(fcoord));
+            vec2 f = fcoord - vec2(bpx);
+            vec3 d_acc = vec3(0.0);
+            float d_w = 0.0;
+            for (int oy = 0; oy <= 1; oy++) {
+                for (int ox = 0; ox <= 1; ox++) {
+                    ivec2 q = clamp(bpx + ivec2(ox, oy), ivec2(0), full_max);
+                    vec4 tap = texelFetch(water_ssr_in, q, 0);
+                    // Accept strictly valid static reflections (exclude empty 0, active char <0, vacated >=2.0).
+                    if (tap.a > 0.02 && tap.a < 1.5) {
+                        float bw = (ox == 0 ? (1.0 - f.x) : f.x) * (oy == 0 ? (1.0 - f.y) : f.y);
+                        d_acc += ovh_sanitize_rgb(tap.rgb) * bw;
+                        d_w += bw;
+                    }
+                }
+            }
+            if (d_w > 0.05) {
+                wr.rgb = mix(ovh_sanitize_rgb(wr.rgb), d_acc / d_w, clamp(d_w, 0.0, 1.0) * 0.55);
+            }
+        }
+
+        // Wave-perturbed Schlick Fresnel (IOR 1.333 -> F0 0.0204) + gentle shallow-water clarity curve.
+        vec3 n_fres = normalize(mix(nV, n_rip_v, 0.55));
+        float ndotv = clamp(dot(n_fres, v), 0.02, 1.0);
+        float fresnel = 0.0204 + 0.9796 * pow(1.0 - ndotv, 5.0);
+        float shore_fade = is_trans_water ? smoothstep(0.008, 0.045, depth_delta) : 1.0;
+        float depth_vis = is_trans_water ? (0.72 + 0.28 * (1.0 - exp(-depth_delta * 2.5))) : 1.0;
+        blend_w = clamp(fresnel * 1.15 + 0.045, 0.045, 0.90) * gi_ubo.p5_extra.x * w_conf * (1.0 - foam_mask * 0.85) * shore_fade * depth_vis;
+    }
+
     if (blend_w <= 0.001) return;
 
-    vec3 out_c = mix(cur.rgb, wr.rgb, blend_w);
-    imageStore(scene, px, vec4(max(out_c, vec3(0.0)), cur.a));
+    vec3 out_c = mix(cur.rgb, ovh_sanitize_rgb(wr.rgb), blend_w);
+    imageStore(scene, px, vec4(ovh_sanitize_rgb(out_c), cur.a));
 }

@@ -1,0 +1,72 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
+// Clean-room MIT Persistent HDR Far-World & Sky Cubemap Cache Updater (overhaul_env_update.comp)
+// Captures genuine distant pixels (sky, clouds, far mountains/islands) inside vk_overhaul_water_exec
+// (post-sky/clouds) into a 64x64x6 RGBA16F cubemap mip 0 with premultiplied coverage alpha.
+// Excludes water and foreground geometry per pixel (no top-row lockout, so cave mouths still capture visible sky).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D d32_depth;
+layout(binding = 1) uniform sampler2D lin_depth;
+layout(binding = 2) uniform sampler2D scene_in;
+layout(binding = 3, rgba16f) uniform image2DArray env_mip0;
+OVERHAUL_GICAM_PREFIX(4)
+    vec4 sun_dir;
+    vec4 env_tint;
+} gi_ubo;
+#include "overhaul_depth.glsl"
+
+layout(push_constant) uniform Params {
+    vec4 size;  // x: full_w, y: full_h, z: 1/full_w, w: 1/full_h
+    vec4 grid;  // x: grid_w, y: grid_h, z: env_res, w: frame_phase
+    vec4 jit;   // x: jitter_uv.x, y: jitter_uv.y, z: ema_alpha, w: is_outdoor (0/1)
+    vec4 cfg;   // x: stride_px, y: z_min_sky, z: max_luma, w: 0
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.grid.x) || gid.y >= int(pc.grid.y)) return;
+    if (gi_ubo.meta.y == 0u) return;
+
+    int stride = max(int(pc.cfg.x + 0.5), 4);
+    uint frame = uint(pc.grid.w + 0.5);
+    ivec2 off = ivec2(int((frame * 5u + uint(gid.y) * 3u) % uint(stride)),
+                      int((frame * 7u + uint(gid.x) * 5u) % uint(stride)));
+    ivec2 full_max = ivec2(pc.size.xy) - 1;
+    ivec2 px = clamp(gid * stride + off, ivec2(0), full_max);
+
+    float z_scene = linearize_d32(texelFetch(d32_depth, px, 0).x);
+    float z_op = lin_to_z(texelFetch(lin_depth, px, 0).x);
+    if (z_scene < z_op - 0.008 && z_scene < 240.0) return; // skip transparent water surfaces
+    if (z_scene < pc.cfg.y) return;                        // distant sky/clouds/mountains only
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    vec2 u = uv - pc.jit.xy;
+    vec2 ndc = u * 2.0 - 1.0;
+    vec3 vp = normalize(vec3(ndc.x / max(gi_ubo.proj_info.x, 1e-4),
+                             -ndc.y / max(gi_ubo.proj_info.y, 1e-4),
+                             -1.0));
+    vec3 dirW = normalize(gi_ubo.cam_right.xyz * vp.x + gi_ubo.cam_up.xyz * vp.y + gi_ubo.cam_back.xyz * vp.z);
+
+    vec3 sc = ovh_sanitize_rgb(texelFetch(scene_in, px, 0).rgb);
+    float max_l = max(pc.cfg.z, 1.0);
+    float lum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > max_l) sc *= (max_l / lum);
+
+    uint face;
+    vec2 euv;
+    env_dir_to_face_uv(dirW, face, euv);
+    int res = max(int(pc.grid.z + 0.5), 1);
+    ivec2 tp = clamp(ivec2(euv * float(res)), ivec2(0), ivec2(res - 1));
+
+    vec4 old = imageLoad(env_mip0, ivec3(tp, int(face)));
+    vec3 out_rgb;
+    if (old.a < 0.05) {
+        out_rgb = sc;
+    } else {
+        vec3 old_rgb = ovh_sanitize_rgb(old.rgb / max(old.a, 1e-4));
+        out_rgb = mix(old_rgb, sc, clamp(pc.jit.z, 0.01, 1.0));
+    }
+    imageStore(env_mip0, ivec3(tp, int(face)), vec4(out_rgb, 1.0));
+}

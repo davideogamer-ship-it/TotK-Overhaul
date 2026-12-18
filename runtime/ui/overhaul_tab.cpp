@@ -43,6 +43,7 @@ static const char *kDebugNames[] = {
     "14: Object Class & Skin/Wet Gate Mask",
     "15: Water Mask & Water SSR Reflections",
     "16: Unified Sun Visibility (lum=combined, R=contact, G=cascade shadow)",
+    "17: Far-World / Sky HDR Cubemap Cache (equirectangular, magenta=unvisited)",
 };
 
 static void section_header(const char *title) {
@@ -263,7 +264,7 @@ extern "C" void tab_overhaul(float scale) {
     // --- Section 4: Diagnostics & Maintenance (Collapsible) ---
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Diagnostics & Maintenance")) {
-        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 17)) {
+        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 18)) {
             vk_overhaul_set_cfg(&cfg, 0); // don't persist debug view to totk.ini
         }
         ImGui::Spacing();

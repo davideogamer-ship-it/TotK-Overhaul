@@ -24,6 +24,7 @@ OVERHAUL_GICAM_PREFIX(9)
 layout(binding = 10) uniform sampler2D ssr_in;                // Half-res denoised SSSR from overhaul_sssr_resolve.comp
 layout(binding = 11) uniform sampler2D ao_hist_in;            // Full-res previous-frame temporal AO+SSIL history
 layout(binding = 12, rgba16f) uniform writeonly image2D ao_hist_out; // Full-res current-frame temporal AO+SSIL history
+layout(binding = 13) uniform samplerCube env_cube;             // 64x64x6 persistent far-world/sky HDR cubemap (Debug 17)
 
 layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: ao_strength (0..1)
@@ -244,6 +245,15 @@ void main() {
         imageStore(scene, px, vec4(cm * 0.30, 1.0));
         return;
     }
+    if (dbg == 17) {
+        float phi = (uv.x - 0.5) * 6.2831853;
+        float theta = (0.5 - uv.y) * 3.14159265;
+        vec3 dir = vec3(cos(theta) * sin(phi), sin(theta), -cos(theta) * cos(phi));
+        vec4 e = textureLod(env_cube, normalize(dir), 0.0);
+        vec3 ec = (e.a > 0.01) ? ovh_sanitize_rgb(e.rgb / max(e.a, 1e-4)) : vec3(0.25, 0.02, 0.25);
+        imageStore(scene, px, vec4((ec / (vec3(1.0) + ec)) * 0.45, 1.0));
+        return;
+    }
 
     // --- Joint-Bilateral Upsample + Phase 7 Temporal XeGTAO/SSIL Accumulation (prev_vp + neighborhood clamp) ---
     float ao_val = 1.0;
@@ -457,11 +467,14 @@ void main() {
                 vec4 ssr = textureLod(ssr_in, uv, 0.0);
                 if (ssr.a > 0.001) {
                     float spec_occ = lagarde_spec_occ(ndotv, ao_eff, roughness);
-                    float f0_scalar = mix(0.04, 0.075, wet_amt);
-                    float fresnel = f0_scalar + (1.0 - f0_scalar) * pow(1.0 - ndotv, 5.0);
-                    float gloss = (1.0 - roughness) * (1.0 - roughness);
-                    float ssr_w = gi_ubo.p5_cfg.x * ssr.a * spec_occ * fresnel * (0.25 + 0.75 * gloss) * gate_spec * (1.0 - 0.55 * emissive_protect);
-                    col += max(ssr.rgb, vec3(0.0)) * ssr_w;
+                    // Frostbite analytical split-sum BRDF + gentle Fdez-Aguera multi-scatter energy recovery.
+                    // Dielectric F0 (TotK color[2/4/6] are empty; no verified metalness G-buffer channel).
+                    vec2 brdf = env_brdf_approx(ndotv, roughness);
+                    vec3 f0 = vec3(mix(0.04, 0.075, wet_amt));
+                    vec3 kS = clamp(f0 * brdf.x + brdf.y, vec3(0.0), vec3(0.95));
+                    float e_ss = clamp(brdf.x + brdf.y, 0.05, 1.0);
+                    vec3 spec_term = mix(kS, kS * (1.0 + f0 * (1.0 / e_ss - 1.0) * 0.5), 0.5);
+                    col += ovh_sanitize_rgb(ssr.rgb) * spec_term * (spec_occ * gi_ubo.p5_cfg.x * ssr.a * gate_spec * (1.0 - 0.55 * emissive_protect));
                 }
             }
 

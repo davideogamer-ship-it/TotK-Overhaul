@@ -128,12 +128,13 @@ void main() {
     vec4 h = vec4(0.0);
     float hist_z = -1.0;  // view-Z of reprojected virtual point (for mover validation)
     vec2 puv = vec2(-1.0);
+    float hist_edge_w = 0.0;
     if (hist_ok) {
         vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
         vec3 p = view_pos(uv, z_w);
         vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
         vec3 ray_dir = normalize(wPos - gi_ubo.cam_pos.xyz);
-        float reproj_dist = (has_cur && cur_conf > 0.05hf) ? max(hit_dist, 2.0) : max(hit_dist, 25.0);
+        float reproj_dist = (has_cur && cur_conf > 0.05hf) ? max(hit_dist, 2.0) : max(hit_dist, 12.0);
         vec3 p_virt = wPos + ray_dir * reproj_dist;
         vec4 wp = vec4(p_virt, 1.0);
         vec4 clip = vec4(dot(gi_ubo.prev_vp[0], wp), dot(gi_ubo.prev_vp[1], wp),
@@ -142,8 +143,10 @@ void main() {
             vec2 ndc = clip.xy / clip.w;
             puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             if (puv.x > 0.002 && puv.x < 0.998 && puv.y > 0.002 && puv.y < 0.998) {
+                float edge_d = min(min(puv.x, 1.0 - puv.x), min(puv.y, 1.0 - puv.y));
+                hist_edge_w = smoothstep(0.002, 0.045, edge_d);
                 h = textureLod(water_hist_in, puv, 0.0);
-                have_hist = (abs(h.a) > 0.02);  // signed alpha = character history
+                have_hist = (abs(h.a) > 0.02) && (hist_edge_w > 0.01);  // signed alpha = character history
                 // View-Z of the virtual point in current camera space.
                 vec3 pv_cur = p_virt - gi_ubo.cam_pos.xyz;
                 hist_z = -dot(pv_cur, gi_ubo.cam_back.xyz);
@@ -156,7 +159,7 @@ void main() {
     float h_conf = (h.a >= 1.5) ? clamp(h.a - 2.0, 0.0, 1.0) : abs(h.a);
     bool h_is_static = have_hist && (h.a > 0.025) && (h_conf > 0.025);
 
-    // Miss persistence path: keep reprojected reflection and decay smoothly (~1.2s visible persistence)
+    // Miss persistence path: dissolve smoothly over ~4-6 frames (no 1.5s phantom trees or edge pops).
     if (!has_cur || cur_conf <= 0.05hf) {
         if (prev_was_char) {
             // Character reflection history: Link/sword moved off this pixel.
@@ -166,18 +169,10 @@ void main() {
             return;
         }
         if (h_is_static) {
-            // Mover validation (Link reflection ghosting fix): the virtual point
-            // was computed with last frame's hit distance. If current depth at
-            // the reprojected texel is significantly farther than hist_z, the
-            // hit surface moved away (character left) - kill persistence now
-            // instead of decaying a stale reflection at his previous position.
-            float decay = 0.975;
+            float decay = 0.65 * hist_edge_w;
             // Mover validation: neighbours hit a character this frame but the
             // centre missed -> Link's reflection just moved off this pixel.
-            // Persisting here paints his reflection at his previous position
-            // (the 0.975 camera-only reprojection cannot track him). Decay
-            // fast instead; static occlusions (no char nearby) keep 0.975.
-            if (hit_is_char) decay = 0.55;
+            if (hit_is_char) decay = 0.0;
             else if (hist_z > 0.0 && have_hist) {
                 ivec2 hpx = ivec2(clamp(puv, vec2(0.0), vec2(0.999)) * pc.size.xy);
                 float cur_z = lin_to_z(texelFetch(lin_depth, clamp(hpx, ivec2(0), full_max), 0).x);
@@ -212,8 +207,8 @@ void main() {
         f16vec3 lo = max(m1 - sigma * 1.50hf, f16vec3(0.0hf));
         f16vec3 hi = m1 + sigma * 1.50hf;
         hr = clamp(hr, lo, hi);
-        out_r = mix(hr, cur_r, 0.10hf);
-        out_conf = mix(float16_t(h_conf), cur_conf, 0.22hf);
+        out_r = mix(cur_r, hr, float16_t(0.78 * hist_edge_w));
+        out_conf = mix(cur_conf, float16_t(h_conf), float16_t(0.65 * hist_edge_w));
     }
 
     // Asymmetric rate limit: conf may fall instantly but rises at most

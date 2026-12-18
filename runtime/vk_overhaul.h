@@ -28,7 +28,7 @@ typedef struct {
     int fog_strength;   // 0..100 (%)
     int dof_strength;   // 0..100 (%) (default 45, gated by dof_on)
     int lod_bias_100;   // -100..0 (hundredths of a mip level, default -50 = -0.50)
-    int debug_view;     // 0=Off, 1..11=Phase3/4, 12=SSSR, 13=Roughness+Wet, 14=ClassMask, 15=WaterSSR
+    int debug_view;     // 0=Off, 1..11=Phase3/4, 12=SSSR, 13=Roughness+Wet, 14=ClassMask, 15=WaterSSR, 16=SunVis, 17=EnvCube
     // Per-effect ON/OFF toggles (preserve slider values when toggled off; 0.00 ms GPU bypass)
     int ao_on;
     int ssil_on;

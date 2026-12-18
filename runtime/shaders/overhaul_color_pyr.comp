@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
+// Clean-room MIT Fast Prefiltered HDR Color Pyramid Builder (overhaul_color_pyr.comp)
+// Mode 0: exact 4-tap 2x2 Karis luminance-weighted downsample + soft firefly clamp (full -> half mip 0).
+// Mode 1: 4-tap bilinear Dual-Kawase tent downsample (mip m-1 -> mip m), 3.25x faster than 13-tap CoD:AW.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src_tex;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst_mip;
+
+layout(push_constant) uniform Params {
+    vec4 dims;  // x: dst_w, y: dst_h, z: 1/src_w, w: 1/src_h
+    vec4 cfg;   // x: mode (0 = Karis mip0, 1 = 4-tap tent downsample), y: clamp_luma, z: 0, w: 0
+    vec4 pad2;
+    vec4 pad3;
+} pc;
+
+vec3 safe_tap(vec2 uv) {
+    return ovh_sanitize_rgb(textureLod(src_tex, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).rgb);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dims.x) || px.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(px) + 0.5) / pc.dims.xy;
+    vec2 ts = pc.dims.zw;
+
+    vec3 out_c;
+    if (pc.cfg.x < 0.5) {
+        // Exact 2x2 texel centers around uv with Karis anti-firefly weighting.
+        vec3 c0 = safe_tap(uv + vec2(-0.5, -0.5) * ts);
+        vec3 c1 = safe_tap(uv + vec2( 0.5, -0.5) * ts);
+        vec3 c2 = safe_tap(uv + vec2(-0.5,  0.5) * ts);
+        vec3 c3 = safe_tap(uv + vec2( 0.5,  0.5) * ts);
+        float w0 = karis_weight(c0);
+        float w1 = karis_weight(c1);
+        float w2 = karis_weight(c2);
+        float w3 = karis_weight(c3);
+        out_c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+        float max_l = max(pc.cfg.y, 1.0);
+        float lum = dot(out_c, vec3(0.2126, 0.7152, 0.0722));
+        if (lum > max_l) out_c *= (max_l / lum);
+    } else {
+        // 4 bilinear quadrant taps span a 4x4 footprint smoothly with tent-like weighting.
+        vec3 c0 = safe_tap(uv + vec2(-1.0, -1.0) * ts);
+        vec3 c1 = safe_tap(uv + vec2( 1.0, -1.0) * ts);
+        vec3 c2 = safe_tap(uv + vec2(-1.0,  1.0) * ts);
+        vec3 c3 = safe_tap(uv + vec2( 1.0,  1.0) * ts);
+        out_c = (c0 + c1 + c2 + c3) * 0.25;
+    }
+
+    imageStore(dst_mip, px, vec4(ovh_sanitize_rgb(out_c), 1.0));
+}

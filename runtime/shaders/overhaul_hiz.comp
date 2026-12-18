@@ -1,54 +1,93 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "overhaul_common.glsl"
-// Clean-room MIT 5-Mip Linear View-Z Min/Max Depth Pyramid Builder (overhaul_hiz.comp)
-// Mode 0: Linearizes 2x2 full-res D32F depth into Mip 0 (RG32F: .x = min view-Z, .y = max view-Z).
-// Mode 1: Downsamples Mip (m-1) -> Mip m via 2x2 (min, max).
-layout(local_size_x = 8, local_size_y = 8) in;
+// Clean-room MIT Single-Pass LDS 5-Mip Linear View-Z Min/Max Depth Pyramid Builder (overhaul_hiz.comp)
+// Builds mips 0..4 in one dispatch per hook (Main and Water stay strictly separate per 8b28ea5/5d42fde).
+// ensure_hiz guarantees mip 0 (w0, h0) is always a multiple of 16, so no thread early-returns
+// and every barrier() executes in uniform control flow across all 256 invocations.
+layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(binding = 0) uniform sampler2D src_tex;
-layout(binding = 1, rg32f) uniform writeonly image2D dst_mip;
-OVERHAUL_GICAM_PREFIX(2)
+layout(binding = 0) uniform sampler2D src_d32;
+layout(binding = 1, rg32f) uniform writeonly image2D dst_mip0;
+layout(binding = 2, rg32f) uniform writeonly image2D dst_mip1;
+layout(binding = 3, rg32f) uniform writeonly image2D dst_mip2;
+layout(binding = 4, rg32f) uniform writeonly image2D dst_mip3;
+layout(binding = 5, rg32f) uniform writeonly image2D dst_mip4;
+OVERHAUL_GICAM_PREFIX(6)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
 #include "overhaul_depth.glsl"
 
 layout(push_constant) uniform Params {
-    vec4 dims;  // x: dst_w, y: dst_h, z: src_w, w: src_h
-    vec4 cfg;   // x: mode (0 = linearize D32F, 1 = min/max downsample)
+    vec4 dims;  // x: w0, y: h0, z: full_w, w: full_h
+    vec4 pad1;
     vec4 pad2;
     vec4 pad3;
 } pc;
 
+shared vec2 lds0[16][16];
+shared vec2 lds1[8][8];
+shared vec2 lds2[4][4];
+shared vec2 lds3[2][2];
+
+vec2 mm2x2(vec2 a, vec2 b, vec2 c, vec2 d) {
+    return vec2(min(min(a.x, b.x), min(c.x, d.x)),
+                max(max(a.y, b.y), max(c.y, d.y)));
+}
+
 void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 dst_max = ivec2(pc.dims.xy) - 1;
-    if (px.x > dst_max.x || px.y > dst_max.y) return;
-
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     ivec2 src_max = ivec2(pc.dims.zw) - 1;
-    ivec2 base = px * 2;
-    ivec2 s00 = clamp(base,                ivec2(0), src_max);
-    ivec2 s10 = clamp(base + ivec2(1, 0),  ivec2(0), src_max);
-    ivec2 s01 = clamp(base + ivec2(0, 1),  ivec2(0), src_max);
-    ivec2 s11 = clamp(base + ivec2(1, 1),  ivec2(0), src_max);
 
-    float min_z, max_z;
-    if (pc.cfg.x < 0.5) {
-        float z00 = linearize_d32(texelFetch(src_tex, s00, 0).x);
-        float z10 = linearize_d32(texelFetch(src_tex, s10, 0).x);
-        float z01 = linearize_d32(texelFetch(src_tex, s01, 0).x);
-        float z11 = linearize_d32(texelFetch(src_tex, s11, 0).x);
-        min_z = min(min(z00, z10), min(z01, z11));
-        max_z = max(max(z00, z10), max(z01, z11));
-    } else {
-        vec2 z00 = texelFetch(src_tex, s00, 0).xy;
-        vec2 z10 = texelFetch(src_tex, s10, 0).xy;
-        vec2 z01 = texelFetch(src_tex, s01, 0).xy;
-        vec2 z11 = texelFetch(src_tex, s11, 0).xy;
-        min_z = min(min(z00.x, z10.x), min(z01.x, z11.x));
-        max_z = max(max(z00.y, z10.y), max(z01.y, z11.y));
+    // Mip 0 (16x16 per workgroup): exact 2x2 D32F linearization matching legacy mode 0.
+    ivec2 p0 = wg * 16 + lid;
+    ivec2 base = p0 * 2;
+    float z00 = linearize_d32(texelFetch(src_d32, clamp(base,               ivec2(0), src_max), 0).x);
+    float z10 = linearize_d32(texelFetch(src_d32, clamp(base + ivec2(1, 0), ivec2(0), src_max), 0).x);
+    float z01 = linearize_d32(texelFetch(src_d32, clamp(base + ivec2(0, 1), ivec2(0), src_max), 0).x);
+    float z11 = linearize_d32(texelFetch(src_d32, clamp(base + ivec2(1, 1), ivec2(0), src_max), 0).x);
+    vec2 mm0 = vec2(min(min(z00, z10), min(z01, z11)),
+                    max(max(z00, z10), max(z01, z11)));
+    imageStore(dst_mip0, p0, vec4(mm0, 0.0, 0.0));
+    lds0[lid.y][lid.x] = mm0;
+    memoryBarrierShared();
+    barrier();
+
+    // Mip 1 (8x8 per workgroup)
+    if (lid.x < 8 && lid.y < 8) {
+        ivec2 b = lid * 2;
+        vec2 mm1 = mm2x2(lds0[b.y][b.x], lds0[b.y][b.x + 1], lds0[b.y + 1][b.x], lds0[b.y + 1][b.x + 1]);
+        imageStore(dst_mip1, wg * 8 + lid, vec4(mm1, 0.0, 0.0));
+        lds1[lid.y][lid.x] = mm1;
     }
+    memoryBarrierShared();
+    barrier();
 
-    imageStore(dst_mip, px, vec4(min_z, max_z, 0.0, 0.0));
+    // Mip 2 (4x4 per workgroup)
+    if (lid.x < 4 && lid.y < 4) {
+        ivec2 b = lid * 2;
+        vec2 mm2 = mm2x2(lds1[b.y][b.x], lds1[b.y][b.x + 1], lds1[b.y + 1][b.x], lds1[b.y + 1][b.x + 1]);
+        imageStore(dst_mip2, wg * 4 + lid, vec4(mm2, 0.0, 0.0));
+        lds2[lid.y][lid.x] = mm2;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Mip 3 (2x2 per workgroup)
+    if (lid.x < 2 && lid.y < 2) {
+        ivec2 b = lid * 2;
+        vec2 mm3 = mm2x2(lds2[b.y][b.x], lds2[b.y][b.x + 1], lds2[b.y + 1][b.x], lds2[b.y + 1][b.x + 1]);
+        imageStore(dst_mip3, wg * 2 + lid, vec4(mm3, 0.0, 0.0));
+        lds3[lid.y][lid.x] = mm3;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // Mip 4 (1x1 per workgroup)
+    if (lid.x == 0 && lid.y == 0) {
+        vec2 mm4 = mm2x2(lds3[0][0], lds3[0][1], lds3[1][0], lds3[1][1]);
+        imageStore(dst_mip4, wg, vec4(mm4, 0.0, 0.0));
+    }
 }

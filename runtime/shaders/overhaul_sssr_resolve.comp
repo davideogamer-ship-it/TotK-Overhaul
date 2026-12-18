@@ -1,25 +1,36 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "overhaul_common.glsl"
-// Clean-room MIT Half-Resolution Spatial-Temporal SSSR Denoiser
-// 3x3 depth-aware spatial pre-filter + Reinhard luminance-space variance clamping using prev_vp reprojection
-// and color[0].g character disocclusion rejection.
+// Clean-room MIT Frostbite-Style Spatial-Temporal SSSR Resolver (overhaul_sssr_resolve.comp)
+// 5-tap IGN-rotated Poisson-disk ray reuse with normalized GGX ratio estimator (BRDF / ray_pdf),
+// contact-hardening cone-mip lookups into color_pyr, dominant-direction multi-step GI cache +
+// far-world HDR cubemap fallback, virtual-point prev_vp temporal reprojection, and roughness-adaptive blending.
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(binding = 0) uniform sampler2D ssr_raw;
-layout(binding = 1) uniform sampler2D ssr_hist_in;
+layout(binding = 0) uniform sampler2D ssr_hits;       // (hit_uv.xy, hit_dist, ray_pdf)
+layout(binding = 1) uniform sampler2D ssr_hist_in;    // resolved previous-frame RGB + conf
 layout(binding = 2, rgba16f) uniform writeonly image2D ssr_hist_out;
 layout(binding = 3) uniform sampler2D lin_depth;
 layout(binding = 4) uniform sampler2D gbuf0;
 OVERHAUL_GICAM_PREFIX(5)
+    vec4 sun_dir;
+    vec4 env_tint;
 } gi_ubo;
+layout(binding = 6) uniform sampler2D gbuf3;
+layout(binding = 7) uniform sampler2D color_pyr;      // 4-mip Karis-filtered HDR color pyramid (trilinear)
+layout(binding = 8, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+#define OVERHAUL_HAS_GI_GRID 1
 #define OVERHAUL_HAS_VIEW_POS_GIUBO 1
 #include "overhaul_depth.glsl"
+layout(binding = 9) uniform samplerCube env_cube;     // 64x64x6 persistent far-world/sky HDR cubemap
+layout(binding = 10) uniform sampler2D sun_vis;       // sun visibility shadow gate
 
 layout(push_constant) uniform Params {
     vec4 size;  // x: ssr_w, y: ssr_h, z: 1/ssr_w, w: 1/ssr_h
-    vec4 full;  // x: full_w, y: full_h, z: 0, w: 0
-    vec4 pad2;
+    vec4 full;  // x: full_w, y: full_h, z: frame_phase, w: has_env (0/1)
+    vec4 pad2;  // x: is_outdoor (0/1), y: 0, z: 0, w: 0
     vec4 pad3;
 } pc;
 
@@ -33,6 +44,35 @@ vec3 from_reinhard(vec3 c) {
     return c / max(1.0 - l, 0.05);
 }
 
+float ggx_d(float ndh, float a2) {
+    float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+float smith_g1(float ndv, float a2) {
+    return (2.0 * ndv) / max(ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv), 1e-4);
+}
+
+float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, vec3 wPos, float wet_strength) {
+    uint b = uint(clamp(round(g3.b * 255.0), 0.0, 255.0));
+    float r = clamp(float(b >> 2u) / 63.0, 0.06, 1.0);
+    bool is_static_world = (obj_class < 0.08);
+    if (is_static_world && wet_strength > 0.001) {
+        float puddle = 0.45 + 0.55 * puddle_mask_xz(wPos.xz);
+        float up_wet = smoothstep(0.25, 0.85, nW.y) * (0.45 + 0.55 * (1.0 - g3.a)) * puddle;
+        r = mix(r, max(r * 0.48, 0.12), wet_strength * up_wet);
+    }
+    return r;
+}
+
+float ssr_shadow_gate(vec2 uv) {
+    float strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
+    if (strength <= 0.001 || gi_ubo.p5_extra[3] < 0.5) return 1.0;
+    float vis = clamp(((gi_ubo.meta.w & 16u) != 0u)
+        ? textureLod(sun_vis, uv, 0.0).b
+        : textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+    return mix(1.0, 0.25 + 0.75 * vis, strength);
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -42,59 +82,196 @@ void main() {
     ivec2 full_max = ivec2(pc.full.xy) - 1;
     ivec2 fpx = clamp(px * 2, ivec2(0), full_max);
     float d0 = texelFetch(lin_depth, fpx, 0).x;
-    float z = gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
-    if (d0 <= 0.0 || d0 >= 0.995) {
+    if (d0 <= 0.0 || d0 >= 0.995 || (gi_ubo.meta.w & 2u) == 0u) {
         imageStore(ssr_hist_out, px, vec4(0.0));
         return;
     }
 
-    // Fast early-out: check center pixel first; only probe 4-cross neighbors if center is empty
-    float c_a = texelFetch(ssr_raw, px, 0).a;
-    if (c_a < 0.001) {
-        if (texelFetch(ssr_raw, clamp(px + ivec2(1, 0), ivec2(0), max_px), 0).a < 0.001 &&
-            texelFetch(ssr_raw, clamp(px - ivec2(1, 0), ivec2(0), max_px), 0).a < 0.001 &&
-            texelFetch(ssr_raw, clamp(px + ivec2(0, 1), ivec2(0), max_px), 0).a < 0.001 &&
-            texelFetch(ssr_raw, clamp(px - ivec2(0, 1), ivec2(0), max_px), 0).a < 0.001) {
-            imageStore(ssr_hist_out, px, vec4(0.0));
-            return;
-        }
+    vec4 hit_c = texelFetch(ssr_hits, px, 0);
+    if (hit_c.z < -0.5 && hit_c.z > -1.5) {
+        imageStore(ssr_hist_out, px, vec4(0.0));
+        return;
     }
 
-    // 3x3 depth-weighted spatial filter in Reinhard luminance space + variance bounds
-    float z_tol = max(0.08, z * 0.04);
+    float z = lin_to_z(d0);
+    vec2 uv = (vec2(fpx) + 0.5) / pc.full.xy;
+    vec3 p = view_pos(uv, z);
+    vec3 v = normalize(-p);
+    vec4 g3 = texelFetch(gbuf3, fpx, 0);
+    if (g3.r + g3.g + g3.b <= 1e-4) {
+        imageStore(ssr_hist_out, px, vec4(0.0));
+        return;
+    }
+    float obj_class = ((gi_ubo.meta.w & 1u) != 0u) ? texelFetch(gbuf0, fpx, 0).g : 0.0;
+    vec3 n = decode_totk_normal(g3);
+    vec3 nW = normalize(gi_ubo.cam_right.xyz * n.x + gi_ubo.cam_up.xyz * n.y + gi_ubo.cam_back.xyz * n.z);
+    vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
+    float roughness = decode_totk_roughness(g3, obj_class, nW, wPos, gi_ubo.p5_cfg.y);
+    float alpha = clamp(roughness * roughness, 0.0036, 1.0);
+    float a2 = alpha * alpha;
+    float ndv = max(dot(n, v), 1e-4);
+    vec3 R0 = reflect(-v, n);
+    vec3 rW = normalize(gi_ubo.cam_right.xyz * R0.x + gi_ubo.cam_up.xyz * R0.y + gi_ubo.cam_back.xyz * R0.z);
+
+    vec3 hit_r = vec3(0.0);
     vec3 m1 = vec3(0.0);
     vec3 m2 = vec3(0.0);
-    float conf_sum = 0.0;
-    float wsum = 0.0;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), max_px);
+    float hit_conf = 0.0;
+    float avg_hit_dist = 0.0;
+    float dist_w_sum = 0.0;
+    float w_sum = 0.0;
+    float conf_w_sum = 0.0;
+    float z_tol = max(0.08, z * 0.04);
+
+    if (hit_c.z > -1.5) {
+        // 5-tap IGN-rotated Poisson-disk local ray reuse (Frostbite normalized ratio estimator)
+        float ang = ign(vec2(px) + vec2(pc.full.z * 3.17, pc.full.z * 7.53)) * 6.2831853;
+        float ca = cos(ang), sa = sin(ang);
+        float radius = mix(1.0, 2.8, clamp(roughness / 0.72, 0.0, 1.0));
+        const vec2 taps[5] = vec2[5](
+            vec2( 0.0,  0.0),
+            vec2( 1.0,  0.35),
+            vec2(-0.85, 0.55),
+            vec2( 0.25,-1.0),
+            vec2(-0.55,-0.75)
+        );
+        for (int i = 0; i < 5; i++) {
+            vec2 ro = (i == 0) ? vec2(0.0) : (vec2(taps[i].x * ca - taps[i].y * sa, taps[i].x * sa + taps[i].y * ca) * radius);
+            ivec2 q = clamp(px + ivec2(round(ro)), ivec2(0), max_px);
             ivec2 qf = clamp(q * 2, ivec2(0), full_max);
-            float qz = gi_ubo.proj_info.w + texelFetch(lin_depth, qf, 0).x * (gi_ubo.proj_info.z - gi_ubo.proj_info.w);
+            float qd = texelFetch(lin_depth, qf, 0).x;
+            if (qd <= 0.0 || qd >= 0.995) continue;
+            float qz = lin_to_z(qd);
             float dz = abs(qz - z) / z_tol;
-            float w = exp(-dz * dz * 2.0) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
-            vec4 s = texelFetch(ssr_raw, q, 0);
-            vec3 r = to_reinhard(max(s.rgb, vec3(0.0)));
-            m1 += r * w;
-            m2 += (r * r) * w;
-            conf_sum += s.a * w;
-            wsum += w;
+            float wz = exp(-dz * dz * 2.0);
+            if (wz < 0.05) continue;
+
+            vec4 qg3 = texelFetch(gbuf3, qf, 0);
+            if (qg3.r + qg3.g + qg3.b <= 1e-4) continue;
+            vec3 qn = decode_totk_normal(qg3);
+            float wn = pow(max(dot(n, qn), 0.0), 8.0);
+            if (wn < 0.05) continue;
+
+            vec4 hq = texelFetch(ssr_hits, q, 0);
+            if (hq.z <= 0.01) continue; // miss or skip
+
+            float hit_d_lin = textureLod(lin_depth, hq.xy, 0.0).x;
+            float hit_z = (hit_d_lin > 0.0 && hit_d_lin < 0.995) ? lin_to_z(hit_d_lin) : (z + hq.z);
+            vec3 hit_p = view_pos(hq.xy, hit_z);
+            vec3 L_q = normalize(hit_p - p);
+            float ndl = dot(n, L_q);
+            if (ndl <= 0.01) continue;
+
+            vec3 H_q = normalize(v + L_q);
+            float ndh = max(dot(n, H_q), 0.0);
+            float brdf_w = ggx_d(ndh, a2) * smith_g1(ndv, a2) / max(4.0 * ndv, 1e-4);
+            float ratio_w = clamp(brdf_w / max(hq.w, 1e-4), 0.0, 8.0);
+            float w = wz * wn * ratio_w * ((i == 0) ? 1.5 : 1.0);
+            if (w <= 1e-4) continue;
+
+            float mip = cone_mip_from_dist(hq.z, hit_z, roughness, pc.full.y, gi_ubo.proj_info.y, 3.0);
+            vec3 sc = ovh_sanitize_rgb(textureLod(color_pyr, hq.xy, mip).rgb);
+            float lum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+            if (lum > 4.5) sc *= (4.5 / lum);
+
+            vec2 edge = min(hq.xy, 1.0 - hq.xy);
+            float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+            float dist_fade = 1.0 - clamp(hq.z / 24.0, 0.0, 0.40);
+            float c_q = edge_fade * dist_fade;
+
+            vec3 sr = to_reinhard(sc);
+            hit_r += sr * w;
+            m1 += sr * w;
+            m2 += (sr * sr) * w;
+            w_sum += w;
+            conf_w_sum += c_q * w;
+            avg_hit_dist += hq.z * w;
+            dist_w_sum += w;
+        }
+        if (w_sum > 1e-4) {
+            hit_r /= w_sum;
+            m1 /= w_sum;
+            m2 /= w_sum;
+            hit_conf = clamp(conf_w_sum / w_sum, 0.0, 1.0);
+            avg_hit_dist /= max(dist_w_sum, 1e-4);
         }
     }
-    m1 /= max(wsum, 1e-5);
-    m2 /= max(wsum, 1e-5);
-    float conf = conf_sum / max(wsum, 1e-5);
+
+    // Tier 2 off-screen / rough fallback: dominant-dir multi-step GI cache (<72m) + HDR sky/far cubemap
+    vec3 cur_r = hit_r;
+    float cur_conf = hit_conf;
+    if (cur_conf < 0.65) {
+        vec3 rW_dom = frostbite_spec_dom_dir(nW, rW, roughness);
+        vec3 gi_rgb = vec3(0.0);
+        float gi_conf = 0.0;
+        if (gi_ubo.meta.y != 0u) {
+            uint lod = gi_lod_for_dist(z);
+            float cs = gi_cell_size(lod);
+            vec4 fb0 = gi_lookup(wPos + rW_dom * (cs * 1.8), -rW_dom, lod, gi_ubo.meta.x);
+            vec4 fb1 = gi_lookup(wPos + rW_dom * (cs * 4.2), -rW_dom, min(lod + 1u, 2u), gi_ubo.meta.x);
+            float wtot = fb0.a + fb1.a;
+            if (wtot > 0.001) {
+                gi_rgb = (fb0.rgb * fb0.a + fb1.rgb * fb1.a) / wtot;
+                gi_conf = clamp(wtot * 0.5, 0.0, 1.0);
+            } else {
+                vec4 fbn = gi_lookup(wPos + nW * (cs * 1.2), -nW, lod, gi_ubo.meta.x);
+                if (fbn.a > 0.001) { gi_rgb = fbn.rgb; gi_conf = fbn.a * 0.70; }
+            }
+        }
+
+        vec3 env_rgb = vec3(0.0);
+        float env_conf = 0.0;
+        if (pc.full.w > 0.5 && gi_conf < 0.85) {
+            float env_mip = clamp(roughness * 5.0, 0.0, 5.0);
+            vec4 e = textureLod(env_cube, rW_dom, env_mip);
+            e = (any(isnan(e)) || any(isinf(e))) ? vec4(0.0) : max(e, vec4(0.0));
+            float ec_w = smoothstep(0.65, 0.95, e.a);
+            if (ec_w > 0.02) {
+                vec3 ec = ovh_sanitize_rgb(e.rgb / max(e.a, 1e-4));
+                float el = dot(ec, vec3(0.2126, 0.7152, 0.0722));
+                if (el > 4.0) ec *= (4.0 / el);
+                bool outdoor = (pc.pad2.x > 0.5);
+                env_rgb = ec;
+                env_conf = ec_w * (outdoor ? 0.55 : 0.45);
+            }
+        }
+
+        vec3 fb_rgb = vec3(0.0);
+        if (gi_conf > 0.001 && env_conf > 0.001) {
+            float g_w = gi_conf / max(gi_conf + env_conf, 1e-4);
+            fb_rgb = mix(env_rgb, gi_rgb, g_w);
+        } else if (gi_conf > 0.001) {
+            fb_rgb = gi_rgb;
+        } else if (env_conf > 0.001) {
+            fb_rgb = env_rgb;
+        }
+        float fb_conf = max(gi_conf * 0.62, env_conf * (1.0 - gi_conf * 0.5));
+        if (hit_c.z < -1.5) fb_conf *= 0.88; // slight attenuation for semi-rough 0.72..0.88 band
+        if (fb_conf > 0.001) {
+            vec3 fb_r = to_reinhard(ovh_sanitize_rgb(fb_rgb));
+            cur_r = (w_sum > 1e-4) ? mix(fb_r, hit_r, hit_conf) : fb_r;
+            cur_conf = max(hit_conf, fb_conf);
+            if (w_sum <= 1e-4) {
+                m1 = fb_r;
+                m2 = fb_r * fb_r;
+            } else {
+                m1 = mix(fb_r, m1, hit_conf);
+                m2 = mix(fb_r * fb_r, m2, hit_conf);
+            }
+        }
+    }
+
     vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
-
-    vec3 out_r = m1;
+    vec3 out_r = cur_r;
+    float out_conf = cur_conf;
     bool hist_ok = ((gi_ubo.meta.w & 8u) != 0u) && (gi_ubo.meta.y != 0u);
-    bool is_char = ((gi_ubo.meta.w & 1u) != 0u) && (texelFetch(gbuf0, fpx, 0).g > 0.251);
+    bool is_char = ((gi_ubo.meta.w & 1u) != 0u) && (obj_class > 0.251);
 
-    if (hist_ok && !is_char) {
-        vec2 uv = (vec2(fpx) + 0.5) / pc.full.xy;
-        vec3 p = view_pos(uv, z);
-        vec3 wPos = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * p.x + gi_ubo.cam_up.xyz * p.y + gi_ubo.cam_back.xyz * p.z;
-        vec4 wp = vec4(wPos, 1.0);
+    if (hist_ok && !is_char && out_conf > 0.001) {
+        // Virtual-point reprojection tracks moving camera reflections cleanly (matching water_resolve).
+        float reproj_dist = (hit_conf > 0.10) ? max(avg_hit_dist, 1.5) : 25.0;
+        vec3 p_virt = wPos + rW * reproj_dist;
+        vec4 wp = vec4(p_virt, 1.0);
         vec4 clip = vec4(dot(gi_ubo.prev_vp[0], wp), dot(gi_ubo.prev_vp[1], wp),
                          dot(gi_ubo.prev_vp[2], wp), dot(gi_ubo.prev_vp[3], wp));
         if (clip.w > 1e-5) {
@@ -102,18 +279,18 @@ void main() {
             vec2 puv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             if (puv.x > 0.002 && puv.x < 0.998 && puv.y > 0.002 && puv.y < 0.998) {
                 vec4 h = textureLod(ssr_hist_in, puv, 0.0);
-                vec3 hr = to_reinhard(max(h.rgb, vec3(0.0)));
-                vec3 lo = max(m1 - sigma * 1.25, vec3(0.0));
-                vec3 hi = m1 + sigma * 1.25;
+                vec3 hr = to_reinhard(ovh_sanitize_rgb(h.rgb));
+                vec3 lo = max(m1 - sigma * 1.35 - vec3(0.02), vec3(0.0));
+                vec3 hi = m1 + sigma * 1.35 + vec3(0.02);
                 hr = clamp(hr, lo, hi);
-                out_r = mix(hr, m1, 0.16);
-                conf = mix(h.a, conf, 0.20);
+                float blend_alpha = mix(0.22, 0.10, clamp(roughness / 0.85, 0.0, 1.0));
+                out_r = mix(hr, cur_r, blend_alpha);
+                out_conf = mix(clamp(h.a, 0.0, 1.0), cur_conf, mix(0.26, 0.16, clamp(roughness / 0.85, 0.0, 1.0)));
             }
         }
     }
 
-    // Same vacated-pixel pollution as composite: never store character
-    // reflections into history (conf=0 makes readers fall back to current).
-    float out_conf = is_char ? 0.0 : conf;
-    imageStore(ssr_hist_out, px, vec4(max(from_reinhard(out_r), vec3(0.0)), out_conf));
+    // Neutral write at character pixels so vacated background never blends Link's stale reflection.
+    float final_conf = is_char ? 0.0 : (out_conf * ssr_shadow_gate(uv));
+    imageStore(ssr_hist_out, px, vec4(ovh_sanitize_rgb(from_reinhard(out_r)), clamp(final_conf, 0.0, 1.0)));
 }
