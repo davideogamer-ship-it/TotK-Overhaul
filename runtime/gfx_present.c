@@ -929,11 +929,11 @@ int vk_present_captured(const uint8_t **px, int *w, int *h, VkFormat *fmt) {
     return ok;
 }
 
-// The captured swapchain image as a PNG (the menu's test hook), RGBA with opaque alpha.
-static void save_capture(const char *path) {
+// Converts the captured swapchain image into RGBA8 with opaque alpha.
+static uint8_t *capture_to_rgba8(void) {
     size_t n = (size_t)g_cap_w * (size_t)g_cap_h * 4;
     uint8_t *px = malloc(n);
-    if (!px) return;
+    if (!px) return NULL;
     int bgra = g_sc_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_sc_fmt == VK_FORMAT_B8G8R8A8_SRGB;
     if (g_sc_hdr) vk_hdr_to_srgb8(g_cap_ptr, px, n / 4, g_sc_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
     else for (size_t i = 0; i < n; i += 4) {
@@ -942,6 +942,13 @@ static void save_capture(const char *path) {
         px[i + 2] = g_cap_ptr[i + (bgra ? 0 : 2)];
         px[i + 3] = 255;
     }
+    return px;
+}
+
+// The captured swapchain image as a PNG (the menu's test hook), RGBA with opaque alpha.
+static void save_capture(const char *path) {
+    uint8_t *px = capture_to_rgba8();
+    if (!px) return;
     rt_write_png(path, px, (uint32_t)g_cap_w, (uint32_t)g_cap_h);
     free(px);
     rt_log("gfx: menu test shot %s (%dx%d)", path, g_cap_w, g_cap_h);
@@ -1070,11 +1077,13 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         g_overlay_on = overlay;
     }
     const char *agent_shot = NULL;
+    int agent_watch = 0;
     if (pair != 1) {
         agent_ctl_tick();
         agent_shot = agent_ctl_pending_shot();
+        agent_watch = agent_ctl_want_capture();
     }
-    int cap = (g_capture || menu_shot || agent_shot) && ensure_capture_buffer();
+    int cap = (g_capture || menu_shot || agent_shot || agent_watch) && ensure_capture_buffer();
     int thumb = pair != 1 && g_th_n && ensure_thumbs();   // the flight recorder keeps the game's frames
 
     VkCommandBuffer cb = g_cb[slot];
@@ -1223,9 +1232,19 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         g_cap_h = (int)g_sc_ext.height;
         g_cap_valid = 1;
         if (menu_shot) save_capture(menu_shot);
-        if (agent_shot) {
-            save_capture(agent_shot);
-            agent_ctl_shot_done(g_cap_w, g_cap_h);
+        if (agent_shot || agent_watch) {
+            uint8_t *rgba = capture_to_rgba8();
+            if (rgba) {
+                if (agent_shot) {
+                    rt_write_png(agent_shot, rgba, (uint32_t)g_cap_w, (uint32_t)g_cap_h);
+                    rt_log("gfx: menu test shot %s (%dx%d)", agent_shot, g_cap_w, g_cap_h);
+                    agent_ctl_shot_done(g_cap_w, g_cap_h);
+                }
+                if (agent_watch) agent_ctl_on_capture(rgba, g_cap_w, g_cap_h);
+                free(rgba);
+            } else if (agent_shot) {
+                agent_ctl_shot_done(0, 0);
+            }
         }
     }
 out:

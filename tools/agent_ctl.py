@@ -27,7 +27,14 @@ ROOT = Path(__file__).resolve().parent.parent
 def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for i in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == 9:
+                raise
+            time.sleep(0.02)
 
 
 def _keep_in_background(proc: subprocess.Popen, stop: threading.Event) -> None:

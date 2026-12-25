@@ -13,10 +13,11 @@
 #include "host.h"
 #include "input_map.h"
 #include "platform/platform.h"
+#include "vk.h"
 #include "vk_exec.h"
 #include "vk_overhaul.h"
 
-enum { MAX_HOLDS = 16, POLL_MIN_NS = 16000000ull };
+enum { MAX_HOLDS = 16, POLL_MIN_NS = 16000000ull, WATCH_MAX_SPIKES = 12, WATCH_TILES = 64 };
 
 typedef struct {
     int active;
@@ -46,6 +47,18 @@ static volatile int32_t g_quit_req;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 static AgentHold g_holds[MAX_HOLDS];
 static int32_t g_pending_mx, g_pending_my;
+
+static int g_watch_active;
+static char g_watch_dir[512];
+static FILE *g_watch_csv;
+static uint8_t *g_prev_rgba;
+static int g_prev_w, g_prev_h;
+static float g_prev_luma, g_prev_dark;
+static float g_prev_tile[WATCH_TILES];
+static int g_have_prev;
+static double g_luma_thresh = 14.0, g_dark_thresh = 0.06, g_tile_thresh = 28.0;
+static uint64_t g_watch_frames;
+static int g_watch_spikes, g_watch_post_save, g_watch_cooldown, g_watch_cur_id;
 
 static void json_escape(const char *src, char *dst, size_t cap) {
     size_t j = 0;
@@ -274,7 +287,68 @@ static void handle_cmd(char *line) {
                  st.width, st.height,
                  st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms, st.lexp_ms);
         write_resp(resp);
+    } else if (!strcmp(cmd, "watch_start")) {
+        char dir[512] = {0};
+        double lt = 14.0, dt = 0.06, tt = 28.0;
+        const char *p = args;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '"') {
+            p++;
+            size_t di = 0;
+            while (*p && *p != '"' && di + 1 < sizeof dir) dir[di++] = *p++;
+            dir[di] = 0;
+            if (*p == '"') p++;
+            sscanf(p, "%lf %lf %lf", &lt, &dt, &tt);
+        } else if (sscanf(p, "%511s %lf %lf %lf", dir, &lt, &dt, &tt) < 1) {
+            write_resp("{\"ok\":false,\"error\":\"usage: watch_start <dir|\"dir\"> [luma_thresh] [dark_thresh] [tile_thresh]\"}\n");
+            return;
+        }
+        if (!dir[0]) {
+            write_resp("{\"ok\":false,\"error\":\"empty watch dir\"}\n");
+            return;
+        }
+        if (g_watch_csv) { fclose(g_watch_csv); g_watch_csv = NULL; }
+        free(g_prev_rgba); g_prev_rgba = NULL;
+        g_prev_w = g_prev_h = 0; g_have_prev = 0;
+        snprintf(g_watch_dir, sizeof g_watch_dir, "%s", dir);
+        plat_file_mkdir_p(g_watch_dir);
+        char csv_path[560];
+        snprintf(csv_path, sizeof csv_path, "%s/watch.csv", g_watch_dir);
+        g_watch_csv = fopen(csv_path, "w");
+        if (!g_watch_csv) {
+            write_resp("{\"ok\":false,\"error\":\"cannot open watch.csv\"}\n");
+            return;
+        }
+        fprintf(g_watch_csv, "frame,world_ms,mean_luma,dark_pct,max_tile_drop,spike\n");
+        fflush(g_watch_csv);
+        g_luma_thresh = lt;
+        g_dark_thresh = dt;
+        g_tile_thresh = tt;
+        g_watch_frames = 0;
+        g_watch_spikes = 0;
+        g_watch_post_save = 0;
+        g_watch_cooldown = 0;
+        g_watch_cur_id = 0;
+        g_watch_active = 1;
+        char ed[1024];
+        json_escape(g_watch_dir, ed, sizeof ed);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"watching\":true,\"dir\":\"%s\"}\n", ed);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "watch_stop")) {
+        if (g_watch_csv) { fflush(g_watch_csv); fclose(g_watch_csv); g_watch_csv = NULL; }
+        free(g_prev_rgba); g_prev_rgba = NULL;
+        g_prev_w = g_prev_h = 0; g_have_prev = 0;
+        g_watch_active = 0;
+        char ed[1024];
+        json_escape(g_watch_dir, ed, sizeof ed);
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":true,\"frames_checked\":%" PRIu64 ",\"spikes_found\":%d,\"dir\":\"%s\"}\n",
+                 g_watch_frames, g_watch_spikes, ed);
+        write_resp(resp);
     } else if (!strcmp(cmd, "quit")) {
+        if (g_watch_csv) { fflush(g_watch_csv); fclose(g_watch_csv); g_watch_csv = NULL; }
+        free(g_prev_rgba); g_prev_rgba = NULL;
+        g_watch_active = 0;
         write_resp("{\"ok\":true,\"quitting\":true}\n");
         __atomic_store_n(&g_quit_req, 1, __ATOMIC_RELEASE);
     } else {
@@ -311,11 +385,8 @@ void agent_ctl_tick(void) {
     if (!plat_file_exists(g_cmd_path)) return;
     uint64_t sz = 0;
     uint8_t *buf = plat_file_read(g_cmd_path, &sz);
+    if (!buf) return;   // retry next tick if transiently locked on Windows
     plat_file_delete(g_cmd_path);
-    if (!buf) {
-        write_resp("{\"ok\":false,\"error\":\"could not read cmd.txt\"}\n");
-        return;
-    }
     handle_cmd((char *)buf);
     free(buf);
 }
@@ -359,6 +430,106 @@ void agent_ctl_shot_done(int w, int h) {
     snprintf(resp, sizeof resp, "{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d}\n", esc, w, h);
     g_shot_pending = 0;
     write_resp(resp);
+}
+
+int agent_ctl_want_capture(void) {
+    return g_enabled && (g_shot_pending || g_watch_active);
+}
+
+void agent_ctl_on_capture(const uint8_t *rgba, int w, int h) {
+    if (!g_enabled || !g_watch_active || !rgba || w <= 0 || h <= 0) return;
+    size_t nbytes = (size_t)w * (size_t)h * 4;
+    if (w != g_prev_w || h != g_prev_h || !g_prev_rgba) {
+        free(g_prev_rgba);
+        g_prev_rgba = malloc(nbytes);
+        g_prev_w = w;
+        g_prev_h = h;
+        g_have_prev = 0;
+    }
+
+    double sum_luma = 0.0;
+    uint64_t dark_n = 0, total_n = 0;
+    double tile_sum[WATCH_TILES] = {0};
+    uint64_t tile_cnt[WATCH_TILES] = {0};
+    for (int y = 0; y < h; y += 8) {
+        int ty = (y * 8) / h;
+        if (ty > 7) ty = 7;
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x += 8) {
+            int tx = (x * 8) / w;
+            if (tx > 7) tx = 7;
+            const uint8_t *p = row + (size_t)x * 4;
+            float luma = 0.299f * (float)p[0] + 0.587f * (float)p[1] + 0.114f * (float)p[2];
+            sum_luma += luma;
+            if (luma < 12.0f) dark_n++;
+            total_n++;
+            int ti = ty * 8 + tx;
+            tile_sum[ti] += luma;
+            tile_cnt[ti]++;
+        }
+    }
+
+    float mean_luma = total_n ? (float)(sum_luma / (double)total_n) : 0.0f;
+    float dark_pct = total_n ? (float)((double)dark_n / (double)total_n) : 0.0f;
+    float cur_tile[WATCH_TILES];
+    float max_tile_drop = 0.0f;
+    for (int i = 0; i < WATCH_TILES; i++) {
+        cur_tile[i] = tile_cnt[i] ? (float)(tile_sum[i] / (double)tile_cnt[i]) : 0.0f;
+        if (g_have_prev) {
+            float drop = g_prev_tile[i] - cur_tile[i];
+            if (drop > max_tile_drop) max_tile_drop = drop;
+        }
+    }
+
+    g_watch_frames++;
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    int64_t wm = frame_step_world_us();
+    char pbuf[640];
+
+    if (g_watch_frames == 10) {
+        snprintf(pbuf, sizeof pbuf, "%s/baseline.png", g_watch_dir);
+        rt_write_png(pbuf, rgba, (uint32_t)w, (uint32_t)h);
+    }
+
+    if (g_watch_post_save > 0) {
+        snprintf(pbuf, sizeof pbuf, "%s/spike_%02d_after.png", g_watch_dir, g_watch_cur_id);
+        rt_write_png(pbuf, rgba, (uint32_t)w, (uint32_t)h);
+        g_watch_post_save--;
+    }
+
+    int spike = 0;
+    if (g_watch_frames > 5 && g_have_prev) {
+        float dl = mean_luma - g_prev_luma;
+        if (dl < 0.0f) dl = -dl;
+        float dd = dark_pct - g_prev_dark;
+        if (dl > (float)g_luma_thresh || dd > (float)g_dark_thresh || max_tile_drop > (float)g_tile_thresh) {
+            spike = 1;
+        }
+    }
+
+    if (g_watch_cooldown > 0) g_watch_cooldown--;
+    if (spike && g_watch_spikes < WATCH_MAX_SPIKES && g_watch_cooldown == 0 && g_prev_rgba) {
+        g_watch_cur_id = g_watch_spikes;
+        snprintf(pbuf, sizeof pbuf, "%s/spike_%02d_before.png", g_watch_dir, g_watch_cur_id);
+        rt_write_png(pbuf, g_prev_rgba, (uint32_t)w, (uint32_t)h);
+        snprintf(pbuf, sizeof pbuf, "%s/spike_%02d_hit.png", g_watch_dir, g_watch_cur_id);
+        rt_write_png(pbuf, rgba, (uint32_t)w, (uint32_t)h);
+        g_watch_spikes++;
+        g_watch_post_save = 1;
+        g_watch_cooldown = 3;
+    }
+
+    if (g_watch_csv) {
+        fprintf(g_watch_csv, "%" PRIu64 ",%" PRId64 ",%.3f,%.5f,%.3f,%d\n",
+                fr, wm >= 0 ? wm / 1000 : -1, mean_luma, dark_pct, max_tile_drop, spike);
+        if ((g_watch_frames % 30) == 0 || spike) fflush(g_watch_csv);
+    }
+
+    if (g_prev_rgba) memcpy(g_prev_rgba, rgba, nbytes);
+    memcpy(g_prev_tile, cur_tile, sizeof cur_tile);
+    g_prev_luma = mean_luma;
+    g_prev_dark = dark_pct;
+    g_have_prev = 1;
 }
 
 int agent_ctl_quit_requested(void) {
