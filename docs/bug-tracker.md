@@ -138,7 +138,7 @@ when `!have_hist`) and a 35% leftover DLSS trail (`dlaa_mv.comp` `char_bias =
 0.65`). Fixed by recovering solid disoccluded hits (`mean_conf > 0.55 &&
 c_raw.a > 0.55`) at full `cur_conf` immediately and boosting `prev_m > 0.05`
 water pixels to `0.95` in `dlss_mask`.
-**Status:** **semi-fixed** (`398b96c`, `ba66f47`, `f2ad793`) — vastly reduced and no longer distracting; a very slight residual halo can still appear during fast jumps/swings over water.
+**Status:** **RESOLVED (2026-12-24)** — initial fix (`398b96c`, `ba66f47`, `f2ad793`) left residual vertical leg/elbow-disocclusion streaks on fast jumps/swings over water (`slot_01` 12-frame burst `cmp_pre_f11.png`). Root cause: when foreground geometry vacated a water pixel, `!is_water` had written `0.0` into `water_hist_out` so `prev_was_char` was false, and `overhaul_water_apply.comp`'s `3×3` dilation only checked `water_meta_in`. Fixed by flagging foreground disocclusion (`just_disoccl = hist_ok && abs(h_same_a) < 0.01 && z_w < 35.0`) as `2.0 + conf` in `overhaul_water_resolve.comp` and expanding reactive dilation in `overhaul_water_apply.comp` to a 12-tap 2-px diamond checking `water_ssr_in` (`< -0.005 || >= 1.5`) + inner `3×3` `water_meta_in`. Re-verified on exact `slot_01` boulder (`0295 -1565`) `Y → X → Y` 16-frame burst (`cmp_post_f11.png`): residual vertical ghost streaks eliminated, `water_ms` unchanged (`0.449 ms` vs `0.455 ms`). *(The curling white ring under Link's elbow in `f06.png` is vanilla TotK's unsheathe air-puff particle, identical at 1:10 AM and 5:40 AM.)*
 
 ### Frame dump 2026-12-12 (dawn field, 05:15–07:15, user-triggered, normal view + debug views)
 Numeric pass analysis (`run/dump/`, 394 images): **no NaNs anywhere** (`nan 0`

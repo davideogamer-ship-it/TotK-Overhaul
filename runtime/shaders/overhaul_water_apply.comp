@@ -128,10 +128,21 @@ void main() {
         {
             bool mc = hit_is_char;
             if (!mc) {
-                for (int dy = -1; dy <= 1 && !mc; dy++) {
-                    for (int dx = -1; dx <= 1; dx++) {
-                        if (dx == 0 && dy == 0) continue;
-                        if (texelFetch(water_meta_in, clamp(px + ivec2(dx, dy), ivec2(0), full_max), 0).x < -0.01) {
+                // 2-px diamond on read-only water_ssr_in catches active char hits (< -0.005),
+                // vacated char hits (>= 1.5), and newly disoccluded foreground water pixels,
+                // plus inner 3x3 check on water_meta_in for moving char reflections.
+                for (int dy = -2; dy <= 2 && !mc; dy++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int manh = abs(dx) + abs(dy);
+                        if (manh == 0 || manh > 2) continue;
+                        ivec2 nq = clamp(px + ivec2(dx, dy), ivec2(0), full_max);
+                        float na = texelFetch(water_ssr_in, nq, 0).a;
+                        if (na < -0.005 || na >= 1.5) {
+                            mc = true;
+                            break;
+                        }
+                        if (abs(dx) <= 1 && abs(dy) <= 1 &&
+                            texelFetch(water_meta_in, nq, 0).x < -0.01) {
                             mc = true;
                             break;
                         }
