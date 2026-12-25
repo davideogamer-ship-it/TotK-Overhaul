@@ -136,6 +136,27 @@ def cmd_launch(a: argparse.Namespace) -> None:
         shutil.rmtree(prof_dir, ignore_errors=True)
     shutil.copytree(save_from, prof_dir)
 
+    if a.slot:
+        save_root = prof_dir / "save"
+        uids = [p for p in save_root.iterdir() if p.is_dir()] if save_root.exists() else []
+        if not uids:
+            sys.exit(f"agent_ctl: no save UID folder under {save_root}")
+        uid_dir = uids[0]
+        src_slot = uid_dir / a.slot
+        if not src_slot.exists():
+            sys.exit(f"agent_ctl: slot {a.slot} not found in {uid_dir}")
+        tmp_slot = uid_dir / "__selected_slot__"
+        shutil.copytree(src_slot, tmp_slot)
+        for sdir in list(uid_dir.glob("slot_*")):
+            shutil.rmtree(sdir, ignore_errors=True)
+        dst_slot = uid_dir / "slot_02"
+        tmp_slot.rename(dst_slot)
+        # Touch mtime on slot_02 files so Continue always picks it.
+        now = time.time()
+        for f in dst_slot.rglob("*"):
+            if f.is_file():
+                os.utime(f, (now, now))
+
     env = dict(os.environ)
     env.update({
         "TOTK_BACKGROUND_WINDOW": "1",
@@ -202,6 +223,10 @@ def cmd_send(a: argparse.Namespace) -> None:
         shot = Path(" ".join(a.command[1:])).resolve()
         shot.parent.mkdir(parents=True, exist_ok=True)
         cmd_str = f"screenshot {shot.as_posix()}"
+    elif a.command and a.command[0] in ("burst", "watch_start") and len(a.command) >= 2:
+        target = a.command[1].strip('"')
+        rest = " ".join(a.command[2:])
+        cmd_str = f'{a.command[0]} "{target}"' + (f" {rest}" if rest else "")
     res = _send_raw(ctl_dir, cmd_str, timeout=a.timeout)
     print(json.dumps(res))
     if not res.get("ok"):
@@ -258,6 +283,7 @@ def main() -> None:
     p_l.add_argument("--work-dir", type=Path, required=True)
     p_l.add_argument("--exe", type=Path, default=ROOT / "run" / "totk-overhaul.exe")
     p_l.add_argument("--save-from", type=Path, default=ROOT / "run" / "profile")
+    p_l.add_argument("--slot", help="Optional save slot name (e.g. slot_01) to load exclusively in the scratch copy")
     p_l.add_argument("--timeout", type=float, default=60.0)
     p_l.add_argument("--env", action="append", default=[], metavar="K=V")
     p_l.set_defaults(func=cmd_launch)

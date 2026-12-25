@@ -60,6 +60,9 @@ static double g_luma_thresh = 14.0, g_dark_thresh = 0.06, g_tile_thresh = 28.0;
 static uint64_t g_watch_frames;
 static int g_watch_spikes, g_watch_post_save, g_watch_cooldown, g_watch_cur_id;
 
+static char g_burst_dir[512];
+static int g_burst_left, g_burst_idx;
+
 static void json_escape(const char *src, char *dst, size_t cap) {
     size_t j = 0;
     for (size_t i = 0; src[i] && j + 2 < cap; i++) {
@@ -364,10 +367,41 @@ static void handle_cmd(char *line) {
                  "{\"ok\":true,\"frames_checked\":%" PRIu64 ",\"spikes_found\":%d,\"dir\":\"%s\"}\n",
                  g_watch_frames, g_watch_spikes, ed);
         write_resp(resp);
+    } else if (!strcmp(cmd, "burst")) {
+        char dir[512] = {0};
+        int count = 12;
+        const char *p = args;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '"') {
+            p++;
+            size_t di = 0;
+            while (*p && *p != '"' && di + 1 < sizeof dir) dir[di++] = *p++;
+            dir[di] = 0;
+            if (*p == '"') p++;
+            sscanf(p, "%d", &count);
+        } else if (sscanf(p, "%511s %d", dir, &count) < 1) {
+            write_resp("{\"ok\":false,\"error\":\"usage: burst <dir|\"dir\"> [count]\"}\n");
+            return;
+        }
+        if (!dir[0]) {
+            write_resp("{\"ok\":false,\"error\":\"empty burst dir\"}\n");
+            return;
+        }
+        if (count < 1) count = 1;
+        if (count > 30) count = 30;
+        snprintf(g_burst_dir, sizeof g_burst_dir, "%s", dir);
+        plat_file_mkdir_p(g_burst_dir);
+        g_burst_idx = 0;
+        g_burst_left = count;
+        char ed[1024];
+        json_escape(g_burst_dir, ed, sizeof ed);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"burst\":%d,\"dir\":\"%s\"}\n", count, ed);
+        write_resp(resp);
     } else if (!strcmp(cmd, "quit")) {
         if (g_watch_csv) { fflush(g_watch_csv); fclose(g_watch_csv); g_watch_csv = NULL; }
         free(g_prev_rgba); g_prev_rgba = NULL;
         g_watch_active = 0;
+        g_burst_left = 0;
         write_resp("{\"ok\":true,\"quitting\":true}\n");
         __atomic_store_n(&g_quit_req, 1, __ATOMIC_RELEASE);
     } else {
@@ -452,11 +486,18 @@ void agent_ctl_shot_done(int w, int h) {
 }
 
 int agent_ctl_want_capture(void) {
-    return g_enabled && (g_shot_pending || g_watch_active);
+    return g_enabled && (g_shot_pending || g_watch_active || g_burst_left > 0);
 }
 
 void agent_ctl_on_capture(const uint8_t *rgba, int w, int h) {
-    if (!g_enabled || !g_watch_active || !rgba || w <= 0 || h <= 0) return;
+    if (!g_enabled || !rgba || w <= 0 || h <= 0) return;
+    if (g_burst_left > 0) {
+        char bp[640];
+        snprintf(bp, sizeof bp, "%s/f%02d.png", g_burst_dir, g_burst_idx++);
+        rt_write_png(bp, rgba, (uint32_t)w, (uint32_t)h);
+        g_burst_left--;
+    }
+    if (!g_watch_active) return;
     size_t nbytes = (size_t)w * (size_t)h * 4;
     if (w != g_prev_w || h != g_prev_h || !g_prev_rgba) {
         free(g_prev_rgba);
