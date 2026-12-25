@@ -57,18 +57,21 @@ def _stop(work_dir: Path) -> dict:
     return _run_ctl("stop", "--work-dir", str(work_dir), check=False)
 
 
-def _load_save_fast(work_dir: Path, timeout: float = 90.0, settle_s: float = 0.0) -> dict:
+def _load_save_fast(work_dir: Path, timeout: float = 90.0, settle_s: float = 0.0, min_world_ms: int = 0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
         res = _send(work_dir, "ping", timeout=10.0)
-        if res.get("world_ms", -1) >= 0:
+        if res.get("world_ms", -1) >= min_world_ms:
             if settle_s > 0:
                 time.sleep(settle_s)
                 res = _send(work_dir, "ping", timeout=10.0)
             return res
-        _send(work_dir, "press", "A", "150", timeout=10.0)
-        time.sleep(2.0)
-    raise TimeoutError(f"world clock did not start within {timeout:.0f}s")
+        if res.get("world_ms", -1) < 0:
+            _send(work_dir, "press", "A", "150", timeout=10.0)
+            time.sleep(2.0)
+        else:
+            time.sleep(0.25)
+    raise TimeoutError(f"world clock did not reach {min_world_ms}ms within {timeout:.0f}s")
 
 
 def _image_diff(path_a: Path, path_b: Path, out_heatmap: Path, amplify: float = 6.0) -> dict:
@@ -113,6 +116,7 @@ def _parse_log(log_path: Path) -> dict:
         "dlss_features": [],
         "frametime_lines": [],
         "waits_lines": [],
+        "pipeline_lines": [],
         "version": None,
         "overhaul_lines": [],
     }
@@ -133,7 +137,9 @@ def _parse_log(log_path: Path) -> dict:
             info["frametime_lines"].append(raw.strip())
         if "waits: at frame" in raw:
             info["waits_lines"].append(raw.strip())
-        if "vk_overhaul:" in raw and ("error" in raw.lower() or "fail" in raw.lower() or "warn" in raw.lower()):
+        if "pipelines built" in raw or "draws skipped" in raw or "pipe_skip" in raw or "prebuild" in raw:
+            info["pipeline_lines"].append(raw.strip())
+        if "vk_overhaul:" in raw and ("error" in raw.lower() or "fail" in raw.lower() or "warn" in raw.lower() or "auto preset" in raw.lower()):
             info["overhaul_lines"].append(raw.strip())
     return info
 
@@ -193,24 +199,48 @@ def _parse_watch_csv(csv_path: Path) -> dict:
     }
 
 
-def run_b9(work_dir: Path, duration: int) -> dict:
+def run_b9(work_dir: Path, duration: int, pan: bool = False, extra_env: list[str] | None = None) -> dict:
     work_dir = work_dir.resolve()
     watch_dir = work_dir / "b9_watch"
-    report: dict = {"mode": "b9", "work_dir": str(work_dir), "duration_s": duration, "stats_samples": []}
+    report: dict = {
+        "mode": "b9",
+        "work_dir": str(work_dir),
+        "duration_s": duration,
+        "pan": pan,
+        "extra_env": extra_env or [],
+        "stats_samples": [],
+    }
     launched = False
     try:
-        report["launch"] = _launch(work_dir)
+        report["launch"] = _launch(work_dir, extra_env=extra_env)
         launched = True
-        report["loaded"] = _load_save_fast(work_dir, timeout=90.0, settle_s=0.0)
-        # Start watching immediately after world clock starts (quote path for spaces).
+        # Wait past the initial loading-screen black wipe (world_ms >= 2000).
+        report["loaded"] = _load_save_fast(work_dir, timeout=90.0, settle_s=0.0, min_world_ms=2000)
+        # Start watching with quoted path for spaces.
         report["watch_start"] = _send(work_dir, "watch_start", f'"{watch_dir.as_posix()}"', "14.0", "0.06", "28.0")
         t_end = time.time() + duration
         next_stat = time.time() + 10.0
+        next_pan = time.time() + 6.0
+        pan_moves = [
+            ("stick", "RSTICK", "20000", "0", "900"),
+            ("stick", "RSTICK", "-20000", "0", "900"),
+            ("stick", "RSTICK", "0", "14000", "700"),
+            ("stick", "LSTICK", "0", "18000", "900"),
+            ("stick", "RSTICK", "22000", "0", "1000"),
+            ("stick", "RSTICK", "0", "-14000", "700"),
+        ]
+        pan_idx = 0
         while time.time() < t_end:
             time.sleep(1.0)
-            if time.time() >= next_stat:
+            now = time.time()
+            if pan and now >= next_pan:
+                mv = pan_moves[pan_idx % len(pan_moves)]
+                _send(work_dir, *mv)
+                pan_idx += 1
+                next_pan = now + 8.0
+            if now >= next_stat:
                 report["stats_samples"].append(_send(work_dir, "stats"))
-                next_stat = time.time() + 10.0
+                next_stat = now + 10.0
         report["watch_stop"] = _send(work_dir, "watch_stop")
         report["final_stats"] = _send(work_dir, "stats")
     finally:
@@ -230,6 +260,60 @@ def run_b9(work_dir: Path, duration: int) -> dict:
         "spikes_found": report.get("watch_stop", {}).get("spikes_found"),
         "spike_rows": report["watch_csv"].get("spike_rows"),
         "max_tile_drop": report["watch_csv"].get("max_tile_drop"),
+        "fatal": len(report["log"]["fatal_lines"]),
+        "errors": len(report["log"]["error_lines"]),
+    }, indent=2))
+    return report
+
+
+def run_v5v6(work_dir: Path) -> dict:
+    work_dir = work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    report: dict = {"mode": "v5v6", "work_dir": str(work_dir), "steps": {}}
+    launched = False
+    try:
+        report["launch"] = _launch(work_dir)
+        launched = True
+        report["loaded"] = _load_save_fast(work_dir, timeout=90.0, settle_s=2.0)
+
+        before = _send(work_dir, "stats")
+        report["steps"]["before"] = before
+
+        # V5: Force budget tight (1.00 ms) so Ultra (~2.9 ms) steps down within ~60 frames.
+        _send(work_dir, "set", "TOTK_OVERHAUL_AUTO_BUDGET", "100")
+        _send(work_dir, "set", "TOTK_OVERHAUL_AUTO_PRESET", "1")
+        time.sleep(5.0)
+        after_v5 = _send(work_dir, "stats")
+        report["steps"]["v5_after"] = after_v5
+        _send(work_dir, "set", "TOTK_OVERHAUL_AUTO_PRESET", "0")
+        _send(work_dir, "set", "TOTK_OVERHAUL_PRESET", "2")
+        time.sleep(0.5)
+
+        # V6: Switch apply_mode to staged (0), verify stats mirror it, restore immediate (1).
+        _send(work_dir, "set", "TOTK_OVERHAUL_APPLY_MODE", "0")
+        time.sleep(0.5)
+        after_v6 = _send(work_dir, "stats")
+        report["steps"]["v6_staged"] = after_v6
+        _send(work_dir, "set", "TOTK_OVERHAUL_APPLY_MODE", "1")
+        time.sleep(0.5)
+        report["steps"]["restored"] = _send(work_dir, "stats")
+
+        report["v5_pass"] = bool(after_v5.get("preset_auto") == 1 and after_v5.get("preset_auto_cur", 99) < before.get("overhaul_preset", 2))
+        report["v6_pass"] = bool(after_v6.get("apply_mode") == 0)
+    finally:
+        if launched:
+            report["stop"] = _stop(work_dir)
+
+    report["log"] = _parse_log(work_dir / "totk.log")
+    out = work_dir / "v5v6_report.json"
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "ok": True,
+        "report": str(out),
+        "v5_pass": report.get("v5_pass"),
+        "v6_pass": report.get("v6_pass"),
+        "v5_after": {k: report["steps"].get("v5_after", {}).get(k) for k in ("overhaul_preset", "preset_auto", "preset_auto_cur", "preset_auto_ms")},
+        "v6_staged": {k: report["steps"].get("v6_staged", {}).get(k) for k in ("apply_mode", "overhaul_preset")},
         "fatal": len(report["log"]["fatal_lines"]),
         "errors": len(report["log"]["error_lines"]),
     }, indent=2))
@@ -335,9 +419,14 @@ def main() -> None:
     p_b9 = sub.add_parser("b9", help="Watch first 60s after save load for 1-2 frame spikes (B9)")
     p_b9.add_argument("--work-dir", type=Path, required=True)
     p_b9.add_argument("--duration", type=int, default=60)
+    p_b9.add_argument("--pan", action="store_true", help="Pan camera and walk gently during watch")
+    p_b9.add_argument("--env", action="append", default=[], metavar="K=V")
 
     p_sw = sub.add_parser("sweep", help="Run B1/V1/V5/V6/V7 A/B + debug + NaN pass dump sweep")
     p_sw.add_argument("--work-dir", type=Path, required=True)
+
+    p_v5 = sub.add_parser("v5v6", help="Verify V5 auto-preset step-down and V6 staged apply_mode")
+    p_v5.add_argument("--work-dir", type=Path, required=True)
 
     p_all = sub.add_parser("all", help="Run b9 then sweep")
     p_all.add_argument("--work-dir", type=Path, required=True)
@@ -345,9 +434,11 @@ def main() -> None:
 
     a = ap.parse_args()
     if a.sub == "b9":
-        run_b9(a.work_dir, a.duration)
+        run_b9(a.work_dir, a.duration, pan=a.pan, extra_env=a.env)
     elif a.sub == "sweep":
         run_sweep(a.work_dir)
+    elif a.sub == "v5v6":
+        run_v5v6(a.work_dir)
     elif a.sub == "all":
         b9_r = run_b9(a.work_dir / "b9", a.duration)
         sw_r = run_sweep(a.work_dir / "sweep")

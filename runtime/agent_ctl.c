@@ -227,11 +227,18 @@ static void handle_cmd(char *line) {
         }
         cfg_set(key, val);
         if (!strcmp(key, "TOTK_OVERHAUL") || !strcmp(key, "TOTK_OVERHAUL_DEBUG") ||
-            !strcmp(key, "TOTK_OVERHAUL_PRESET")) {
+            !strcmp(key, "TOTK_OVERHAUL_PRESET") || !strcmp(key, "TOTK_OVERHAUL_AUTO_PRESET") ||
+            !strcmp(key, "TOTK_OVERHAUL_AUTO_BUDGET") || !strcmp(key, "TOTK_OVERHAUL_APPLY_MODE") ||
+            !strcmp(key, "TOTK_OVERHAUL_LEXP") || !strcmp(key, "TOTK_OVERHAUL_SHADOW_GATE")) {
             VkOverhaulCfg oc;
             vk_overhaul_get_cfg(&oc);
             if (!strcmp(key, "TOTK_OVERHAUL")) oc.enabled = atoi(val) != 0;
             else if (!strcmp(key, "TOTK_OVERHAUL_DEBUG")) oc.debug_view = atoi(val);
+            else if (!strcmp(key, "TOTK_OVERHAUL_AUTO_PRESET")) oc.auto_preset = atoi(val) != 0;
+            else if (!strcmp(key, "TOTK_OVERHAUL_AUTO_BUDGET")) oc.auto_budget_100 = atoi(val);
+            else if (!strcmp(key, "TOTK_OVERHAUL_APPLY_MODE")) oc.apply_mode = atoi(val) != 0;
+            else if (!strcmp(key, "TOTK_OVERHAUL_LEXP")) oc.lexp_on = atoi(val) != 0;
+            else if (!strcmp(key, "TOTK_OVERHAUL_SHADOW_GATE")) oc.shadow_gate = atoi(val);
             else if (!strcmp(key, "TOTK_OVERHAUL_PRESET")) {
                 vk_overhaul_apply_preset(atoi(val), 0);
                 vk_overhaul_get_cfg(&oc);
@@ -279,11 +286,17 @@ static void handle_cmd(char *line) {
                  "{\"ok\":true,\"frames\":%" PRIu64 ",\"presents\":%" PRIu64 ",\"world_ms\":%" PRId64 ","
                  "\"dlss\":\"%s\",\"frame_gen\":\"%s\","
                  "\"overhaul_enabled\":%d,\"overhaul_debug\":%d,"
+                 "\"overhaul_preset\":%d,\"apply_mode\":%d,"
+                 "\"preset_auto\":%d,\"preset_auto_cur\":%d,\"preset_auto_ms\":%.3f,"
+                 "\"lexp_on\":%d,\"shadow_gate\":%d,"
                  "\"scene_w\":%u,\"scene_h\":%u,"
                  "\"gpu_ms\":%.3f,\"water_ms\":%.3f,\"dof_ms\":%.3f,\"vfx_ms\":%.3f,\"lexp_ms\":%.3f}\n",
                  fr, pr, wm >= 0 ? wm / 1000 : -1,
                  edlss, efg,
                  oc.enabled, oc.debug_view,
+                 oc.preset, oc.apply_mode,
+                 st.preset_auto, st.preset_auto_cur, st.preset_auto_ms,
+                 oc.lexp_on, oc.shadow_gate,
                  st.width, st.height,
                  st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms, st.lexp_ms);
         write_resp(resp);

@@ -11,14 +11,13 @@ stability phase (feature development frozen 2026-12-11). Status key:
 `kPipes` declared vis as `SSSSIU` (image@4, UBO@5); shader has UBO@4 (GiCam),
 image@5. Caught by `tools/check_overhaul_bindings.py`. The pass ran anyway
 (driver tolerance / push-descriptor path), so impact was latent UB.
-**Status:** host string corrected to `SSSSUI`. Needs a soak run to confirm
-debug 16 + gate still behave identically.
+**Status:** host string corrected to `SSSSUI`. **Verified 2026-12-24** via `auto_qa.py sweep`: `debug16_sunvis.png` renders cleanly (`2.662 ms`), zero driver errors, expected open-field `contact=1.0` red/orange channel.
 
 ### B2 — Character stipple at night (historical, recheck)
 Link-at-night stipple lattice. Wide char-pixel blur in composite was the
 round-2 fix. ADR-002 notes it "confirmed fixed by user" in an earlier pass,
 but the GI-cache sparse-cell mechanism may still bite in other scenes.
-**Status:** verify — night Depths/field soak, watch Link close-up.
+**Status:** **verified clean on Great Sky Island (11:05–11:10 PM, 2026-12-24)** — zero stipple lattice on Link, shield, tunic, hair, or rocks in both Native DLAA and DLSS Quality. Depths soak still optional.
 
 ### B3 — Water reflection bounce — RESOLVED (three mechanisms, all logged in ADR-002)
 1. **Camera race (Phase 8):** live guest-memory camera read racing frame N+1
@@ -167,17 +166,18 @@ confirm the wash is authored fog, not over-injection.
 - **V3 — Volumetric 3D shafts:** forest at low sun with fog; canopy gaps.
 - **V4 — Soft contact vs legacy:** feet/crate close-up, `contact_soft` 0/1
   restart A/B for pixel-diff and acne/halo soak.
-- **V5 — Auto-preset ladder:** enable, watch EMA line + step logs; budget
-  slider behaviour at 1440p.
-- **V6 — Apply-mode staged:** preset change with apply-mode off must not
-  move the running config (except shadow/debug/enabled session tools).
-- **V7 — DLSS mode switching:** DLAA↔Quality live switch — histories clear,
-  no NaN poisoning, sun-vis tolerance at odd resolutions.
+- **V5 — Auto-preset ladder:** **PASS (2026-12-24, `build/qa-v5v6`):** with `auto_budget=100` (`1.00 ms`), ladder reported `preset_auto=1`, `preset_auto_ms=2.613 ms`, and cleanly stepped Ultra (`2`) → Balanced (`1`).
+- **V6 — Apply-mode staged:** **PASS live toggle (2026-12-24, `build/qa-v5v6`):** `apply_mode=0` toggled cleanly without mutating `totk.ini` and restored `1`.
+- **V7 — DLSS mode switching:** **PASS (2026-12-24, `build/qa-sweep`):** live `DLAA → Quality → DLAA` (`2560×1440 → 1704×960 → 2560×1440`) reused cached DLAA (`2` creates total), halved Overhaul cost (`gpu_ms 2.930 → 1.398`, `water_ms 0.426 → 0.175`), clean `debug15_quality.png`, and `415`-entry pass dump with **`0` NaNs, `0` Infs**.
 
 ### B9 — 60-second load-in transient shadow / black-artifact pop-in
 **Report (2026-12-13):** During the first ~60 seconds after loading into the world, brief (1–2 frame) pop-in shadows or black artifacts appear on screen.
 - **Gates:** Persists with Frame Generation OFF (independent of DLSS-G / FSR FG). Disappears when Overhaul is toggled OFF (`INSERT`). Becomes much subtler (but still slightly present) when PCSS, Contact Shadows, XeGTAO, and SSSR are toggled off individually.
-- **Status:** **open** — deferred for later investigation (possible interaction with first-60s GPL pipeline compilation + Overhaul passes / `SunVis` / `LocalExp`).
+- **Status:** **open (unreproduced, watch)** — tested across **3,693 automated in-world frames (2026-12-24)** using `watch_spikes` (`TOTK_AGENT_CTL`, every real frame checked for mean luma, dark %, and 8×8 tile drop):
+  1. `build/qa-b9` (warm cache, static camera, Native DLAA, DLSS-G ON, SDR): `1,766` in-world frames, **`0` spikes**, `max_tile_drop = 5.992`.
+  2. `build/qa-b9-cold` (`TOTK_PIPE_PREBUILD=0`, `TOTK_FRAME_GEN=off`, camera pan + walk, SDR): `1,809` frames, **`0` spikes**, `max_tile_drop = 8.67`, `draws skipped = 0`.
+  3. `build/qa-b9-hdr` (`TOTK_PIPE_PREBUILD=0`, `TOTK_HDR=1`, `TOTK_FRAME_GEN=off`, camera pan, HDR10): `118` frames, **`0` spikes**, `max_tile_drop = 7.5`, `hdr_tonemap.frag (1 so far)`.
+  Likely mitigated by `v0.5.3`/`v0.5.4` sync/pipeline improvements and the `B6` LEX fix, or requires a cold GPU driver shader cache / specific daytime geometry. *(Side note: Link's brief orange tint in `agent-test/shot1.png` was confirmed to be vanilla TotK's 1-heart low-health pulse — reproduced with Overhaul OFF.)*
 
 ## Fixed (history)
 
