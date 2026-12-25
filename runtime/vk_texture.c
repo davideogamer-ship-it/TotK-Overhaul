@@ -3360,7 +3360,8 @@ void vk_sampler_register(int id, const samp_par *s) {
 static int dlss_biased(const samp_par *k) {
     int rep_s = k->ws == NVN_WRAP_MODE_REPEAT || k->ws == NVN_WRAP_MODE_MIRRORED_REPEAT;
     int rep_t = k->wt == NVN_WRAP_MODE_REPEAT || k->wt == NVN_WRAP_MODE_MIRRORED_REPEAT;
-    return !k->cmp_mode && k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR && (rep_s || rep_t);
+    return !k->cmp_mode && k->magf == NVN_MAG_FILTER_LINEAR && (rep_s || rep_t) &&
+           (k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || k->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
 }
 
 static int ovh_biased(const samp_par *k) {

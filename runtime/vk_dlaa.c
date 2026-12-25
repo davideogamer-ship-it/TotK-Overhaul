@@ -1646,24 +1646,26 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only
-    if (D.fg) fg_prepare(ex, e, z, zv, &cam, rows, jx, jy, D.reset || cut || !rows);
     int timed = T.on > 0 && T.used[T.slot];   // mv_pass began this frame's slot
     if (timed) times_mark(cb, T_DL0);
     uint64_t c0 = timed ? kern_now_ns() : 0;
-    rec_drain();   // NGX and FSR record into the command buffer themselves: the recorder thread must have made every call
+    rec_drain();   // fg_prepare (vk_dlssg_tag_scene), NGX and FSR record raw Vulkan commands: drain the recorder first
     if (timed) T.cpu_drain += kern_now_ns() - c0;
+    if (D.fg) fg_prepare(ex, e, z, zv, &cam, rows, jx, jy, D.reset || cut || !rows);
     if (D.fsr) {
         if (!fsr_evaluate(ex, e, t, z, ow, oh, jx, jy, timed, &cam)) return;
         goto engine_done;
     }
+    // Always update per-size dimensions/quality on the shared D.params object so reusing a cached D.sizes[] feature
+    // after visiting another DLSS mode does not pass stale Width/Height/PerfQualityValue to NGX.
+    p_setu(p, "Width", w);
+    p_setu(p, "Height", h);
+    p_setu(p, "OutWidth", ow);
+    p_setu(p, "OutHeight", oh);
+    p_seti(p, "PerfQualityValue", perf_quality(w, ow));
     if (!e->feat) {
         p_setu(p, "CreationNodeMask", 1);
         p_setu(p, "VisibilityNodeMask", 1);
-        p_setu(p, "Width", w);
-        p_setu(p, "Height", h);
-        p_setu(p, "OutWidth", ow);
-        p_setu(p, "OutHeight", oh);
-        p_seti(p, "PerfQualityValue", perf_quality(w, ow));
         // IsHDR | MVLowRes: linear scene light, motion vectors at the render size, no exposure texture; AutoExposure
         // (1 << 6) unless dlss_fixed_exposure. With AutoExposure DLSS estimates the exposure from each frame itself, and
         // in the Depths, where the whole scene is dark, the estimate moved with the camera; distant blocks under uniform
@@ -2461,7 +2463,10 @@ int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
         if (fxaa) return 0;
     }
     if (!known) return 0;
-    if (!ex->depth.image) return D.up;   // the scaling pass, which DLSS replaced
+    if (!ex->depth.image) {
+        if (D.up) fx_found = 1;
+        return D.up;   // the scaling pass, which DLSS replaced
+    }
     if (!fxaa && !fx_found) {
         fx_found = 1;
         rt_log("dlaa: fxaa = 0 skips the game's FXAA (fragment shader %016llx)", (unsigned long long)h);

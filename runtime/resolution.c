@@ -816,10 +816,9 @@ void res_fov_live(void) {
 void res_dynres_live(void) {
     static int set = -2, shown = -1;
     if (set == -2) set = rt_patch_set("fixres");
-    int e = vk_upscaler_engine();
-    int fsr = vk_upscaler_on() && (e == UPSCALER_FSR3 || e == UPSCALER_FSR4 || e == UPSCALER_XESS);
-    int dyn = cfg_bool("TOTK_DYNAMIC_RES") && !fsr;
-    int state = dyn | fsr << 1;
+    int upscaled = vk_upscaler_on();
+    int dyn = cfg_bool("TOTK_DYNAMIC_RES") && !upscaled;
+    int state = dyn | upscaled << 1;
     if (state == shown) return;
     shown = state;
     if (set < 0) {
@@ -828,9 +827,9 @@ void res_dynres_live(void) {
     }
     rt_patch_switch(set, !dyn);
     rt_log("resolution: dynamic resolution %s",
-           dyn   ? "on: the game's own 100, 90 or 80 %"
-           : fsr ? "off while the scene upscaler runs: the scene stays at 100 %"
-                 : "off: the scene stays at 100 %");
+           dyn        ? "on: the game's own 100, 90 or 80 %"
+           : upscaled ? "off while the scene upscaler runs: the scene stays at 100 %"
+                      : "off: the scene stays at 100 %");
 }
 
 void res_wanted(unsigned out[2]) {
