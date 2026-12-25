@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agent_ctl.h"
 #include "cfg.h"
 #include "cheats.h"
 #include "fs.h"
@@ -315,9 +316,14 @@ static void series_shot(const tex_t *t, uint64_t n) {
 void rt_frame_presented(const tex_t *t, uint64_t n) {
     const RtConfig *cfg = rt_config();
     series_shot(t, n);
-    int64_t w = cfg->seconds ? frame_step_world_us() : -1;
-    if (w < 0 || (double)w < cfg->seconds * 1e6) return;
-    if (cfg->shot) save_shot(t, cfg->shot);
+    int quit_req = agent_ctl_quit_requested();
+    if (quit_req) {
+        rt_log("agent_ctl: quit requested");
+    } else {
+        int64_t w = cfg->seconds ? frame_step_world_us() : -1;
+        if (w < 0 || (double)w < cfg->seconds * 1e6) return;
+        if (cfg->shot) save_shot(t, cfg->shot);
+    }
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "
            "shader failures %llu, draws skipped %llu)\n", (unsigned long long)g.frames,
@@ -392,6 +398,7 @@ void rt_boot(void) {
     gameplay_tweaks_init();
     res_init();
     cheats_init();   // after the patch sets: a cheat's set follows its setting
+    agent_ctl_init();
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);

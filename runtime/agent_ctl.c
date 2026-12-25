@@ -1,0 +1,366 @@
+// Opt-in live agent control bridge (TOTK_AGENT_CTL=<dir>).
+// Polls <dir>/cmd.txt on presents when enabled, executes live commands (input, config,
+// screenshot, pass dump, stats, quit), and writes atomic JSON responses to <dir>/resp.json.
+#include "agent_ctl.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cfg.h"
+#include "gfx.h"
+#include "host.h"
+#include "input_map.h"
+#include "platform/platform.h"
+#include "vk_exec.h"
+#include "vk_overhaul.h"
+
+enum { MAX_HOLDS = 16, POLL_MIN_NS = 16000000ull };
+
+typedef struct {
+    int active;
+    int kind;       // 0 = buttons mask, 1 = LSTICK, 2 = RSTICK
+    uint64_t mask;
+    int32_t x, y;
+    uint64_t end_ns;
+} AgentHold;
+
+static const struct { const char *name; int bit; } k_buttons[] = {
+    {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y},
+    {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R},
+    {"L", B_L}, {"R", B_R}, {"ZL", B_ZL}, {"ZR", B_ZR},
+    {"PLUS", B_PLUS}, {"MINUS", B_MINUS},
+    {"LEFT", B_LEFT}, {"UP", B_UP}, {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
+};
+
+static int g_enabled;
+static char g_dir[512];
+static char g_cmd_path[560];
+static char g_resp_path[560];
+static char g_shot_path[560];
+static int g_shot_pending;
+static uint64_t g_last_poll_ns;
+static volatile int32_t g_quit_req;
+
+static PlatMutex g_lock = PLAT_MUTEX_INIT;
+static AgentHold g_holds[MAX_HOLDS];
+static int32_t g_pending_mx, g_pending_my;
+
+static void json_escape(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\\' || c == '"') {
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c >= 0x20) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = 0;
+}
+
+static void write_resp(const char *json) {
+    plat_file_write_atomic(g_resp_path, json, strlen(json));
+}
+
+static int button_bit(const char *name) {
+    for (size_t i = 0; i < sizeof k_buttons / sizeof *k_buttons; i++) {
+        if (!strcmp(name, k_buttons[i].name)) return k_buttons[i].bit;
+    }
+    return -1;
+}
+
+static void add_hold(int kind, uint64_t mask, int32_t x, int32_t y, uint64_t hold_ms) {
+    if (hold_ms < 16) hold_ms = 16;
+    if (hold_ms > 30000) hold_ms = 30000;
+    uint64_t end_ns = plat_now_ns() + hold_ms * 1000000ull;
+    plat_mutex_lock(&g_lock);
+    int slot = -1;
+    uint64_t earliest = UINT64_MAX;
+    int earliest_i = 0;
+    for (int i = 0; i < MAX_HOLDS; i++) {
+        if (!g_holds[i].active) { slot = i; break; }
+        if (g_holds[i].end_ns < earliest) { earliest = g_holds[i].end_ns; earliest_i = i; }
+    }
+    if (slot < 0) slot = earliest_i;
+    g_holds[slot].active = 1;
+    g_holds[slot].kind = kind;
+    g_holds[slot].mask = mask;
+    g_holds[slot].x = x;
+    g_holds[slot].y = y;
+    g_holds[slot].end_ns = end_ns;
+    plat_mutex_unlock(&g_lock);
+}
+
+static void trim_inplace(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+        s[--n] = 0;
+}
+
+static void handle_cmd(char *line) {
+    trim_inplace(line);
+    while (*line == ' ' || *line == '\t') line++;
+    if (!*line) {
+        write_resp("{\"ok\":false,\"error\":\"empty command\"}\n");
+        return;
+    }
+
+    char cmd[32] = {0};
+    int off = 0;
+    sscanf(line, "%31s%n", cmd, &off);
+    const char *args = line + off;
+    while (*args == ' ' || *args == '\t') args++;
+
+    char resp[1536];
+    if (!strcmp(cmd, "ping")) {
+        uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        uint64_t pr = gfx_presents_shown();
+        int64_t wm = frame_step_world_us();
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":true,\"frames\":%" PRIu64 ",\"presents\":%" PRIu64 ",\"world_ms\":%" PRId64 "}\n",
+                 fr, pr, wm >= 0 ? wm / 1000 : -1);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "press")) {
+        char btn[32] = {0};
+        unsigned long hold_ms = 150;
+        if (sscanf(args, "%31s %lu", btn, &hold_ms) < 1) {
+            write_resp("{\"ok\":false,\"error\":\"usage: press <BTN> [hold_ms]\"}\n");
+            return;
+        }
+        int bit = button_bit(btn);
+        if (bit < 0) {
+            write_resp("{\"ok\":false,\"error\":\"unknown button\"}\n");
+            return;
+        }
+        add_hold(0, 1ull << bit, 0, 0, hold_ms);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"cmd\":\"press\",\"button\":\"%s\",\"hold_ms\":%lu}\n", btn, hold_ms);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "combo")) {
+        char list[128] = {0};
+        unsigned long hold_ms = 350;
+        if (sscanf(args, "%127s %lu", list, &hold_ms) < 1) {
+            write_resp("{\"ok\":false,\"error\":\"usage: combo <B1+B2> [hold_ms]\"}\n");
+            return;
+        }
+        uint64_t mask = 0;
+        char copy[128];
+        snprintf(copy, sizeof copy, "%s", list);
+        char *tok = strtok(copy, "+");
+        while (tok) {
+            int bit = button_bit(tok);
+            if (bit < 0) {
+                snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"unknown button in combo: %s\"}\n", tok);
+                write_resp(resp);
+                return;
+            }
+            mask |= 1ull << bit;
+            tok = strtok(NULL, "+");
+        }
+        if (!mask) {
+            write_resp("{\"ok\":false,\"error\":\"empty combo\"}\n");
+            return;
+        }
+        add_hold(0, mask, 0, 0, hold_ms);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"cmd\":\"combo\",\"buttons\":\"%s\",\"hold_ms\":%lu}\n", list, hold_ms);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "stick")) {
+        char which[16] = {0};
+        long x = 0, y = 0;
+        unsigned long hold_ms = 300;
+        if (sscanf(args, "%15s %ld %ld %lu", which, &x, &y, &hold_ms) < 3) {
+            write_resp("{\"ok\":false,\"error\":\"usage: stick LSTICK|RSTICK <x> <y> [hold_ms]\"}\n");
+            return;
+        }
+        int kind = !strcmp(which, "LSTICK") ? 1 : !strcmp(which, "RSTICK") ? 2 : 0;
+        if (!kind) {
+            write_resp("{\"ok\":false,\"error\":\"stick must be LSTICK or RSTICK\"}\n");
+            return;
+        }
+        if (x < -32767) x = -32767;
+        if (x > 32767) x = 32767;
+        if (y < -32767) y = -32767;
+        if (y > 32767) y = 32767;
+        add_hold(kind, 0, (int32_t)x, (int32_t)y, hold_ms);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"cmd\":\"stick\",\"stick\":\"%s\",\"x\":%ld,\"y\":%ld,\"hold_ms\":%lu}\n",
+                 which, x, y, hold_ms);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "mouse")) {
+        long dx = 0, dy = 0;
+        if (sscanf(args, "%ld %ld", &dx, &dy) < 2) {
+            write_resp("{\"ok\":false,\"error\":\"usage: mouse <dx> <dy>\"}\n");
+            return;
+        }
+        plat_mutex_lock(&g_lock);
+        g_pending_mx += (int32_t)dx;
+        g_pending_my += (int32_t)dy;
+        plat_mutex_unlock(&g_lock);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"cmd\":\"mouse\",\"dx\":%ld,\"dy\":%ld}\n", dx, dy);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "set")) {
+        char key[64] = {0};
+        int koff = 0;
+        if (sscanf(args, "%63s%n", key, &koff) < 1) {
+            write_resp("{\"ok\":false,\"error\":\"usage: set <KEY> <VALUE>\"}\n");
+            return;
+        }
+        const char *val = args + koff;
+        while (*val == ' ' || *val == '\t') val++;
+        if (!*val) {
+            write_resp("{\"ok\":false,\"error\":\"usage: set <KEY> <VALUE>\"}\n");
+            return;
+        }
+        cfg_set(key, val);
+        if (!strcmp(key, "TOTK_OVERHAUL") || !strcmp(key, "TOTK_OVERHAUL_DEBUG") ||
+            !strcmp(key, "TOTK_OVERHAUL_PRESET")) {
+            VkOverhaulCfg oc;
+            vk_overhaul_get_cfg(&oc);
+            if (!strcmp(key, "TOTK_OVERHAUL")) oc.enabled = atoi(val) != 0;
+            else if (!strcmp(key, "TOTK_OVERHAUL_DEBUG")) oc.debug_view = atoi(val);
+            else if (!strcmp(key, "TOTK_OVERHAUL_PRESET")) {
+                vk_overhaul_apply_preset(atoi(val), 0);
+                vk_overhaul_get_cfg(&oc);
+            }
+            if (strcmp(key, "TOTK_OVERHAUL_PRESET") != 0) vk_overhaul_set_cfg(&oc, 0);
+        }
+        char ek[128], ev[256];
+        json_escape(key, ek, sizeof ek);
+        json_escape(val, ev, sizeof ev);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"cmd\":\"set\",\"key\":\"%s\",\"value\":\"%s\"}\n", ek, ev);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "screenshot")) {
+        if (!*args) {
+            write_resp("{\"ok\":false,\"error\":\"usage: screenshot <path>\"}\n");
+            return;
+        }
+        snprintf(g_shot_path, sizeof g_shot_path, "%s", args);
+        g_shot_pending = 1;
+        // Response is deferred until agent_ctl_shot_done().
+    } else if (!strcmp(cmd, "dump")) {
+        int ahead = 2;
+        if (*args) {
+            ahead = atoi(args);
+            if (ahead < 1) ahead = 1;
+        }
+        vk_dump_arm_next(ahead);
+        snprintf(resp, sizeof resp, "{\"ok\":true,\"armed\":true,\"ahead\":%d}\n", ahead);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "stats")) {
+        VkOverhaulStats st;
+        VkOverhaulCfg oc;
+        memset(&st, 0, sizeof st);
+        memset(&oc, 0, sizeof oc);
+        vk_overhaul_get_stats(&st);
+        vk_overhaul_get_cfg(&oc);
+        const char *dlss = cfg_get("TOTK_DLSS");
+        const char *fg = cfg_get("TOTK_FRAME_GEN");
+        uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        uint64_t pr = gfx_presents_shown();
+        int64_t wm = frame_step_world_us();
+        char edlss[64], efg[64];
+        json_escape(dlss ? dlss : "", edlss, sizeof edlss);
+        json_escape(fg ? fg : "", efg, sizeof efg);
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":true,\"frames\":%" PRIu64 ",\"presents\":%" PRIu64 ",\"world_ms\":%" PRId64 ","
+                 "\"dlss\":\"%s\",\"frame_gen\":\"%s\","
+                 "\"overhaul_enabled\":%d,\"overhaul_debug\":%d,"
+                 "\"scene_w\":%u,\"scene_h\":%u,"
+                 "\"gpu_ms\":%.3f,\"water_ms\":%.3f,\"dof_ms\":%.3f,\"vfx_ms\":%.3f,\"lexp_ms\":%.3f}\n",
+                 fr, pr, wm >= 0 ? wm / 1000 : -1,
+                 edlss, efg,
+                 oc.enabled, oc.debug_view,
+                 st.width, st.height,
+                 st.gpu_ms, st.water_ms, st.dof_ms, st.vfx_ms, st.lexp_ms);
+        write_resp(resp);
+    } else if (!strcmp(cmd, "quit")) {
+        write_resp("{\"ok\":true,\"quitting\":true}\n");
+        __atomic_store_n(&g_quit_req, 1, __ATOMIC_RELEASE);
+    } else {
+        char ec[64];
+        json_escape(cmd, ec, sizeof ec);
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"unknown command: %s\"}\n", ec);
+        write_resp(resp);
+    }
+}
+
+void agent_ctl_init(void) {
+    const char *dir = getenv("TOTK_AGENT_CTL");
+    if (!dir || !*dir) {
+        g_enabled = 0;
+        return;
+    }
+    snprintf(g_dir, sizeof g_dir, "%s", dir);
+    plat_file_mkdir_p(g_dir);
+    snprintf(g_cmd_path, sizeof g_cmd_path, "%s/cmd.txt", g_dir);
+    snprintf(g_resp_path, sizeof g_resp_path, "%s/resp.json", g_dir);
+    g_shot_pending = 0;
+    g_last_poll_ns = 0;
+    g_quit_req = 0;
+    g_enabled = 1;
+    rt_log("agent_ctl: active on %s", g_dir);
+}
+
+void agent_ctl_tick(void) {
+    if (!g_enabled || g_shot_pending) return;
+    uint64_t now = plat_now_ns();
+    if (g_last_poll_ns && now - g_last_poll_ns < POLL_MIN_NS) return;
+    g_last_poll_ns = now;
+
+    if (!plat_file_exists(g_cmd_path)) return;
+    uint64_t sz = 0;
+    uint8_t *buf = plat_file_read(g_cmd_path, &sz);
+    plat_file_delete(g_cmd_path);
+    if (!buf) {
+        write_resp("{\"ok\":false,\"error\":\"could not read cmd.txt\"}\n");
+        return;
+    }
+    handle_cmd((char *)buf);
+    free(buf);
+}
+
+void agent_ctl_apply_input(uint64_t *buttons, int32_t sl[2], int32_t sr[2],
+                           int32_t *mx, int32_t *my, int32_t *wh) {
+    if (!g_enabled) return;
+    (void)wh;
+    uint64_t now = plat_now_ns();
+    plat_mutex_lock(&g_lock);
+    for (int i = 0; i < MAX_HOLDS; i++) {
+        AgentHold *h = &g_holds[i];
+        if (!h->active) continue;
+        if (now >= h->end_ns) {
+            h->active = 0;
+            continue;
+        }
+        if (h->kind == 0) *buttons |= h->mask;
+        else if (h->kind == 1) { sl[0] = h->x; sl[1] = h->y; }
+        else if (h->kind == 2) { sr[0] = h->x; sr[1] = h->y; }
+    }
+    if (g_pending_mx || g_pending_my) {
+        int64_t x = (int64_t)*mx + g_pending_mx;
+        int64_t y = (int64_t)*my + g_pending_my;
+        *mx = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
+        *my = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
+        g_pending_mx = g_pending_my = 0;
+    }
+    plat_mutex_unlock(&g_lock);
+}
+
+const char *agent_ctl_pending_shot(void) {
+    return (g_enabled && g_shot_pending) ? g_shot_path : NULL;
+}
+
+void agent_ctl_shot_done(int w, int h) {
+    if (!g_enabled || !g_shot_pending) return;
+    char esc[1024];
+    char resp[1280];
+    json_escape(g_shot_path, esc, sizeof esc);
+    snprintf(resp, sizeof resp, "{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d}\n", esc, w, h);
+    g_shot_pending = 0;
+    write_resp(resp);
+}
+
+int agent_ctl_quit_requested(void) {
+    return __atomic_load_n(&g_quit_req, __ATOMIC_ACQUIRE);
+}

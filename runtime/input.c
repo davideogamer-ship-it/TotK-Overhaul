@@ -19,6 +19,7 @@
 #include <string.h>
 #include <SDL3/SDL.h>
 
+#include "agent_ctl.h"
 #include "cfg.h"
 #include "host.h"
 #include "input.h"
@@ -272,7 +273,6 @@ static uint64_t script_seen;
 
 static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!script_state) script_load();
-    if (!script_n) return;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
     int64_t w = frame_step_world_us();
     for (int i = 0; i < script_n; i++) {
@@ -297,6 +297,7 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
         } else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
+    agent_ctl_apply_input(b, sl, sr, &script_mouse[0], &script_mouse[1], &script_wheel);
 }
 
 // TOTK_INPUT_RECORD=<file>: writes the merged input as TOTK_INPUT_SCRIPT lines, one per button press and per stick

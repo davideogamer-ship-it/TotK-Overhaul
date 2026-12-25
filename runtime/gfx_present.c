@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agent_ctl.h"
 #include "cfg.h"
 #include "flight.h"
 #include "fs.h"
@@ -1068,7 +1069,12 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
         g_overlay_on = overlay;
     }
-    int cap = (g_capture || menu_shot) && ensure_capture_buffer();
+    const char *agent_shot = NULL;
+    if (pair != 1) {
+        agent_ctl_tick();
+        agent_shot = agent_ctl_pending_shot();
+    }
+    int cap = (g_capture || menu_shot || agent_shot) && ensure_capture_buffer();
     int thumb = pair != 1 && g_th_n && ensure_thumbs();   // the flight recorder keeps the game's frames
 
     VkCommandBuffer cb = g_cb[slot];
@@ -1217,6 +1223,10 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         g_cap_h = (int)g_sc_ext.height;
         g_cap_valid = 1;
         if (menu_shot) save_capture(menu_shot);
+        if (agent_shot) {
+            save_capture(agent_shot);
+            agent_ctl_shot_done(g_cap_w, g_cap_h);
+        }
     }
 out:
     plat_rmutex_unlock(&g_pl);
