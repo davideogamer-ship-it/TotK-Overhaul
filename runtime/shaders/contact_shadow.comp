@@ -66,9 +66,24 @@ vec3 decode_totk_normal(vec4 g3) {
     return normalize(vec3(p * d, d - 1.0));
 }
 
+shared float s_up_cov;
+shared float s_up_vis;
+
 void main() {
+    if (pc.opt.w > 0.5) {
+        if (gl_LocalInvocationIndex == 0u) {
+            float covered = 0.0;
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    covered += 1.0 - clamp(texelFetch(up_face, ivec2(i * 4 + 1, j * 4 + 1), 0).x, 0.0, 1.0);
+            s_up_cov = covered / 16.0;
+            s_up_vis = 1.0 - smoothstep(0.25, 0.5, s_up_cov);
+        }
+        barrier();
+    }
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
+    if (pc.opt.w > 0.5 && pc.opt.x < 0.5 && s_up_vis <= 0.0) return;
     float d = texelFetch(lin_depth, px, 0).x;
     if (d <= 0.0 || d >= 0.999) return;   // nothing drawn, or the sky
     float z = d * pc.proj.z;
@@ -83,12 +98,9 @@ void main() {
     // 0 where geometry is within 5 m. A camera whose upward face is mostly covered within reach is under rock, and the
     // march is left out there; open sky reads 1 on the whole face. 16 texels spread over the face are enough.
     if (pc.opt.w > 0.5) {
-        float covered = 0.0;
-        for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 4; j++) covered += 1.0 - clamp(texelFetch(up_face, ivec2(i * 4 + 1, j * 4 + 1), 0).x, 0.0, 1.0);
-        vis *= 1.0 - smoothstep(0.25, 0.5, covered / 16.0);
+        vis *= s_up_vis;
         if (pc.opt.x > 2.5) {
-            imageStore(scene, px, vec4(covered / 16.0, texelFetch(up_face, ivec2(8, 8), 0).x, 0.0, 1.0));
+            imageStore(scene, px, vec4(s_up_cov, texelFetch(up_face, ivec2(8, 8), 0).x, 0.0, 1.0));
             return;
         }
     } else if (pc.opt.x > 2.5) {
@@ -106,11 +118,16 @@ void main() {
     // already put on it (dark silhouettes of rock faces in the Gerudo sandstorm haze). Faces at a grazing angle to the
     // sun get a share that grows with that angle.
     bool soft = pc.opt.z > 0.5;
-    vec3 nrm = normal_at(px, p);
+    vec3 nrm;
+    bool have_g3_nrm = false;
     if (soft) {
         vec4 g3 = texelFetch(gbuf3, px, 0);
-        if (g3.r + g3.g + g3.b > 1e-4) nrm = decode_totk_normal(g3);
+        if (g3.r + g3.g + g3.b > 1e-4) {
+            nrm = decode_totk_normal(g3);
+            have_g3_nrm = true;
+        }
     }
+    if (!have_g3_nrm) nrm = normal_at(px, p);
     float lit = smoothstep(0.0, 0.3, dot(nrm, pc.light.xyz));
     if (!(lit > 0.0)) return;   // also a NaN normal: the march is skipped rather than writing NaN into the colour
     // the march grows with distance, as one pixel covers more ground; thickness keeps thin blades from hiding the sky
@@ -118,24 +135,25 @@ void main() {
     float thick = 0.15 + z * 0.01;
     const int STEPS = 16;
     float step_len = len / float(STEPS), t = step_len * (0.25 + ign(vec2(px)));
+    vec3 ray_step = pc.light.xyz * step_len;
+    vec3 q = p + pc.light.xyz * t;
     float occ = 0.0;
     if (soft) {
         // Soft occupancy: accumulate transmittance by penetration depth
         // instead of a binary first hit. Character-class occluders are
         // skipped (cascades own them); sky gaps never occlude.
         float trans = 1.0;
-        for (int i = 0; i < STEPS; i++, t += step_len) {
-            vec3 q = p + pc.light.xyz * t;
+        for (int i = 0; i < STEPS; i++, q += ray_step) {
             if (q.z >= -0.05) break;
             vec2 quv = to_uv(q);
             if (any(lessThan(quv, vec2(0.0))) || any(greaterThan(quv, vec2(1.0)))) break;
             ivec2 qpx = ivec2(quv * pc.size.xy);
             float qd = texelFetch(lin_depth, qpx, 0).x;
             if (qd <= 0.0 || qd >= 0.999) continue;
-            if (texelFetch(gbuf0, qpx, 0).g > 0.251) continue;
             float sz = qd * pc.proj.z;
             float delta = -q.z - sz;
             if (delta > 0.02 + z * 0.002 && delta < thick) {
+                if (texelFetch(gbuf0, qpx, 0).g > 0.251) continue;
                 float pen = clamp(delta / thick, 0.0, 1.0);
                 trans *= 1.0 - 0.55 * pen * (1.0 - float(i) / float(STEPS) * 0.5);
                 if (trans < 0.02) break;
@@ -143,8 +161,7 @@ void main() {
         }
         occ = 1.0 - trans;
     } else {
-        for (int i = 0; i < STEPS; i++, t += step_len) {
-            vec3 q = p + pc.light.xyz * t;
+        for (int i = 0; i < STEPS; i++, q += ray_step) {
             if (q.z >= -0.05) break;
             vec2 quv = to_uv(q);
             if (any(lessThan(quv, vec2(0.0))) || any(greaterThan(quv, vec2(1.0)))) break;
