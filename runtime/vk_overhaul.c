@@ -122,26 +122,27 @@ typedef struct {
     int shadow_gate, vis_contact, vis_mode, vfx_occl;
 } OvhPreset;
 static const OvhPreset kPresets[5] = {
-    // Performance (~0.8 ms overhaul + stock shadows): Half-Res AO/SSIL/GI,
+    // Performance (~1.6 ms @ 1440p + stock shadows): Half-Res 3x5 AO/SSIL/GI,
     // SSSR/Wet/Skin/DoF OFF, PCSS stock single-compare (on=0), base contact
-    // OFF, gate off (no vis build at all). Fastest honest floor.
+    // OFF, gate off (no vis build at all). Fastest clean floor.
     {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0,
      0, 0, 1, 0, 0, 0, 0, 0, 60, 0, 100},
-    // Balanced (~1.4 ms + PCSS ~0.2): Half-Res AO + Full Suite, DoF OFF,
-    // PCSS 40 stock radii, contact 40 legacy march, gate 50 (vis built).
+    // Balanced (~1.9 ms @ 1440p): Half-Res 3x5 AO + Full Suite, DoF OFF,
+    // PCSS 40 stock radii, contact 50 soft, gate 75 (vis built).
     {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-     40, 40, 0, 0, 0, 1, 1, 50, 40, 1, 100},
-    // Ultra (~1.9 ms + PCSS ~0.3, Default): Full-Res 2-Slice AO + Full Suite,
+     40, 50, 1, 0, 0, 1, 1, 75, 50, 1, 100},
+    // Ultra (~2.9 ms @ 1440p, Default): Full-Res 2x4 AO + Full Suite,
     // PCSS 60 search 6/maxR 7, contact 60 soft, gate 100 + vis contact 60.
     {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
      60, 60, 1, 7, 6, 1, 1, 100, 60, 1, 100},
-    // Max (~2.4 ms + PCSS ~0.35): Full-Res 3-Slice AO + 20-Step SSSR, Crisp,
-    // PCSS 100 search 10/maxR 10, contact 80 soft, gate 100 + vis contact 80.
-    {85, 130, 100, 100, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-     100, 80, 1, 10, 10, 1, 1, 100, 80, 1, 100},
-    // Cinematic (Max tier + rich atmosphere + Bokeh DoF ON, widest PCSS)
+    // Max (~3.7 ms @ 1440p): Full-Res 3x5 AO + 20-Step SSSR, DoF OFF,
+    // PCSS 100 search 8/maxR 9, contact 80 soft, gate 100 + vis contact 80.
+    {82, 125, 95, 95, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+     100, 80, 1, 9, 8, 1, 1, 100, 80, 1, 100},
+    // Cinematic (~3.9 ms @ 1440p): Max tier + rich atmosphere + Bokeh DoF ON,
+    // PCSS 120 search 10/maxR 11, contact 80 soft, gate 100 + vis contact 80.
     {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-     120, 80, 1, 12, 12, 1, 1, 100, 80, 1, 100},
+     120, 80, 1, 11, 10, 1, 1, 100, 80, 1, 100},
 };
 static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     const OvhPreset *pr = &kPresets[clampi(preset, 0, 4)];
@@ -535,6 +536,9 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
         return;
     }
     O.cfg = c;
+    if (!O.cfg.enabled) {
+        O.stats.gpu_ms = O.stats.water_ms = O.stats.dof_ms = O.stats.vfx_ms = O.stats.lexp_ms = 0.0f;
+    }
     if (save_ini) save_cfg_ini(&c);
 }
 
@@ -542,6 +546,9 @@ int vk_overhaul_toggle(void) {
     load_cfg_once();
     int next = O.cfg.enabled ? 0 : 1;
     O.cfg.enabled = next;
+    if (!next) {
+        O.stats.gpu_ms = O.stats.water_ms = O.stats.dof_ms = O.stats.vfx_ms = O.stats.lexp_ms = 0.0f;
+    }
     char buf[8];
     snprintf(buf, sizeof buf, "%d", next);
     cfg_set("TOTK_OVERHAUL", buf);

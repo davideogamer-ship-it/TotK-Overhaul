@@ -18,11 +18,11 @@ static const char *kPresetNames[] = {
 };
 
 static const char *kPresetDescs[] = {
-    "~0.8 ms overhaul | Half-Res AO/SSIL/GI + Water + VolFog | SSSR/Wet/Skin/DoF OFF | PCSS+contact OFF (stock shadows)",
-    "~1.4 ms + PCSS | Half-Res AO + Full Suite | DoF OFF | PCSS 40 stock radii, contact 40 legacy, gate 50",
-    "~1.9 ms + PCSS (Default) | Full-Res 2-Slice AO + Full Suite | DoF OFF | PCSS 60 s6/r7, contact 60 soft, gate 100",
-    "~2.4 ms + PCSS | Full-Res 3-Slice AO + 20-Step SSSR | DoF OFF | PCSS 100 s10/r10, contact 80 soft, gate 100",
-    "~2.7 ms + PCSS | Max + Bokeh DoF ON | PCSS 120 s12/r12, contact 80 soft, gate 100 (widest penumbrae)",
+    "~1.6 ms @ 1440p | Half-Res 3x5 AO/SSIL/GI + Water + VolFog | SSSR/Wet/Skin/DoF OFF | Stock shadows",
+    "~1.9 ms @ 1440p | Half-Res 3x5 AO + Full Suite | DoF OFF | PCSS 40 stock radii, contact 50 soft, gate 75",
+    "~2.9 ms @ 1440p (Default) | Full-Res 2x4 AO + Full Suite | DoF OFF | PCSS 60 s6/r7, contact 60 soft, gate 100",
+    "~3.7 ms @ 1440p | Full-Res 3x5 AO + 20-Step SSSR | DoF OFF | PCSS 100 s8/r9, contact 80 soft, gate 100",
+    "~3.9 ms @ 1440p | Max + Bokeh DoF ON | PCSS 120 s10/r11, contact 80 soft, gate 100",
 };
 
 static const char *kDebugNames[] = {

@@ -240,7 +240,7 @@ void main() {
 
         int q = int(pc.cfg.w + 0.5);
         int num_slices = (q == 1) ? 2 : 3;
-        int num_steps  = (q == 2) ? 7 : ((q == 1) ? 4 : 6);
+        int num_steps  = (q == 2) ? 5 : ((q == 1) ? 4 : 5);
 
         float ao_sum = 0.0;
         float ao_w_sum = 0.0;
