@@ -412,6 +412,129 @@ def run_sweep(work_dir: Path) -> dict:
     return report
 
 
+def _dark_pct(path: Path, thresh: float = 12.0) -> float:
+    arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+    luma = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+    return round(float((luma < thresh).mean() * 100.0), 4)
+
+
+def _crop_zoom(src: Path, dst: Path, box_frac: tuple[float, float, float, float], scale: int = 2) -> None:
+    im = Image.open(src).convert("RGB")
+    w, h = im.size
+    box = (int(box_frac[0] * w), int(box_frac[1] * h), int(box_frac[2] * w), int(box_frac[3] * h))
+    crop = im.crop(box)
+    if scale > 1:
+        crop = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.NEAREST)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    crop.save(dst)
+
+
+def run_verify_v(work_dir: Path) -> dict:
+    work_dir = work_dir.resolve()
+    run_a = work_dir / "run_legacy"
+    run_b = work_dir / "run_soft"
+    shots = work_dir / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    report: dict = {"mode": "verify-v", "work_dir": str(work_dir), "steps": {}, "diffs": {}}
+
+    # Run A: Legacy contact shadows (restart A/B)
+    launched = False
+    try:
+        report["launch_a"] = _launch(run_a, extra_env=["TOTK_CONTACT_SOFT=0", "TOTK_FRAME_GEN=off"])
+        launched = True
+        report["loaded_a"] = _load_save_fast(run_a, timeout=90.0, min_world_ms=2500)
+        _send(run_a, "stick", "RSTICK", "0", "-10000", "300")
+        time.sleep(0.8)
+        report["steps"]["v4_legacy_stats"] = _send(run_a, "stats")
+        report["steps"]["v4_legacy_shot"] = _send(run_a, "screenshot", (shots / "v4_legacy.png").as_posix())
+    finally:
+        if launched:
+            report["stop_a"] = _stop(run_a)
+
+    # Run B: Soft contact shadows + V1 (night gate) + V3 (volumetric fog/Debug 5) + V2 (VFX occlusion)
+    launched = False
+    try:
+        report["launch_b"] = _launch(run_b, extra_env=["TOTK_CONTACT_SOFT=1", "TOTK_FRAME_GEN=off"])
+        launched = True
+        report["loaded_b"] = _load_save_fast(run_b, timeout=90.0, min_world_ms=2500)
+        _send(run_b, "stick", "RSTICK", "0", "-10000", "300")
+        time.sleep(0.8)
+        report["steps"]["v4_soft_stats"] = _send(run_b, "stats")
+        report["steps"]["v4_soft_shot"] = _send(run_b, "screenshot", (shots / "v4_soft.png").as_posix())
+
+        # V1: Night shadow gate 100 vs 0
+        report["steps"]["v1_gate100_shot"] = _send(run_b, "screenshot", (shots / "v1_gate100.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_SHADOW_GATE", "0")
+        time.sleep(0.8)
+        report["steps"]["v1_gate0_stats"] = _send(run_b, "stats")
+        report["steps"]["v1_gate0_shot"] = _send(run_b, "screenshot", (shots / "v1_gate0.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_SHADOW_GATE", "100")
+
+        # V3: Volumetric fog 55 vs 0 + Debug 5
+        _send(run_b, "stick", "RSTICK", "0", "12000", "350")
+        time.sleep(0.8)
+        report["steps"]["v3_fog55_shot"] = _send(run_b, "screenshot", (shots / "v3_fog55.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_FOG", "0")
+        time.sleep(0.8)
+        report["steps"]["v3_fog0_shot"] = _send(run_b, "screenshot", (shots / "v3_fog0.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_FOG", "55")
+        _send(run_b, "set", "TOTK_OVERHAUL_DEBUG", "5")
+        time.sleep(0.8)
+        report["steps"]["v3_debug5_shot"] = _send(run_b, "screenshot", (shots / "v3_debug5_volfog.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_DEBUG", "0")
+
+        # V2: VFX occlusion 100 vs 0
+        _send(run_b, "set", "TOTK_OVERHAUL_VFX_OCCL", "100")
+        time.sleep(0.6)
+        report["steps"]["v2_occl100_stats"] = _send(run_b, "stats")
+        report["steps"]["v2_occl100_shot"] = _send(run_b, "screenshot", (shots / "v2_occl100.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_VFX_OCCL", "0")
+        time.sleep(0.6)
+        report["steps"]["v2_occl0_stats"] = _send(run_b, "stats")
+        report["steps"]["v2_occl0_shot"] = _send(run_b, "screenshot", (shots / "v2_occl0.png").as_posix())
+        _send(run_b, "set", "TOTK_OVERHAUL_VFX_OCCL", "100")
+    finally:
+        if launched:
+            report["stop_b"] = _stop(run_b)
+
+    pairs = [
+        ("v4_contact_soft", "v4_legacy.png", "v4_soft.png", "diff_v4_contact_soft.png", 8.0),
+        ("v1_night_gate", "v1_gate100.png", "v1_gate0.png", "diff_v1_night_gate.png", 8.0),
+        ("v3_fog", "v3_fog55.png", "v3_fog0.png", "diff_v3_fog.png", 8.0),
+        ("v2_vfx_occl", "v2_occl100.png", "v2_occl0.png", "diff_v2_vfx_occl.png", 8.0),
+    ]
+    for key, fa, fb, fheat, amp in pairs:
+        pa, pb = shots / fa, shots / fb
+        if pa.exists() and pb.exists():
+            report["diffs"][key] = _image_diff(pa, pb, shots / fheat, amplify=amp)
+
+    if (shots / "v4_legacy.png").exists() and (shots / "v4_soft.png").exists():
+        feet_box = (0.38, 0.56, 0.62, 0.90)
+        _crop_zoom(shots / "v4_legacy.png", shots / "v4_legacy_feet.png", feet_box, scale=2)
+        _crop_zoom(shots / "v4_soft.png", shots / "v4_soft_feet.png", feet_box, scale=2)
+
+    if (shots / "v1_gate100.png").exists() and (shots / "v1_gate0.png").exists():
+        report["v1_dark_pct"] = {
+            "gate100": _dark_pct(shots / "v1_gate100.png"),
+            "gate0": _dark_pct(shots / "v1_gate0.png"),
+        }
+
+    report["log_a"] = _parse_log(run_a / "totk.log")
+    report["log_b"] = _parse_log(run_b / "totk.log")
+
+    out = work_dir / "verify_v_report.json"
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "ok": True,
+        "report": str(out),
+        "diffs": {k: {"mae": v.get("mae"), "psnr_db": v.get("psnr_db"), "pct_gt_5": v.get("pct_px_gt_5")} for k, v in report["diffs"].items()},
+        "v1_dark_pct": report.get("v1_dark_pct"),
+        "fatal": len(report["log_a"]["fatal_lines"]) + len(report["log_b"]["fatal_lines"]),
+        "errors": len(report["log_a"]["error_lines"]) + len(report["log_b"]["error_lines"]),
+    }, indent=2))
+    return report
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Automated QA runner for TotK-Overhaul")
     sub = ap.add_subparsers(dest="sub", required=True)
@@ -428,6 +551,9 @@ def main() -> None:
     p_v5 = sub.add_parser("v5v6", help="Verify V5 auto-preset step-down and V6 staged apply_mode")
     p_v5.add_argument("--work-dir", type=Path, required=True)
 
+    p_vv = sub.add_parser("verify-v", help="Run V4/V1/V3/V2 A/B verification captures and diffs")
+    p_vv.add_argument("--work-dir", type=Path, required=True)
+
     p_all = sub.add_parser("all", help="Run b9 then sweep")
     p_all.add_argument("--work-dir", type=Path, required=True)
     p_all.add_argument("--duration", type=int, default=60)
@@ -439,6 +565,8 @@ def main() -> None:
         run_sweep(a.work_dir)
     elif a.sub == "v5v6":
         run_v5v6(a.work_dir)
+    elif a.sub == "verify-v":
+        run_verify_v(a.work_dir)
     elif a.sub == "all":
         b9_r = run_b9(a.work_dir / "b9", a.duration)
         sw_r = run_sweep(a.work_dir / "sweep")

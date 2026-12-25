@@ -160,12 +160,10 @@ confirm the wash is authored fog, not over-injection.
 
 ## Verification debt (no known bug, unproven areas)
 
-- **V1 — Night over-darkening:** gate + contact + vis at night/moonlight.
-  Floors should prevent crush; unproven in-game.
-- **V2 — VFX occlusion:** torch/fire behind wall, `vfx_occl` 0 vs 100.
-- **V3 — Volumetric 3D shafts:** forest at low sun with fog; canopy gaps.
-- **V4 — Soft contact vs legacy:** feet/crate close-up, `contact_soft` 0/1
-  restart A/B for pixel-diff and acne/halo soak.
+- **V1 — Night over-darkening:** **VERIFIED on GSI night (2026-12-24, `build/qa-verify-v`):** `dark_pct` (`luma < 12`) is `0.0128%` at `shadow_gate=100` vs `0.0216%` at `gate=0` — zero black crush. *Perf note:* `overhaul_vis.comp` (`gate=100` vs `0`) accounts for `~0.95 ms` (`2.934 → 1.984 ms`) at 1440p Native DLAA. Cave/Depths moonlight save still optional.
+- **V2 — VFX occlusion:** live toggle `100 vs 0` stable (`2.960 vs 2.958 ms`, `0` errors, 2026-12-24); **needs a save with a torch/fire behind a wall** to verify occlusion darkening visually.
+- **V3 — Volumetric 3D shafts:** night volumetric fog buffer (`v3_debug5_volfog.png`) verified clean (zero banding/NaNs, 2026-12-24); **daytime forest canopy shafts** still need a low-sun forest save.
+- **V4 — Soft contact vs legacy:** **PASS (2026-12-24, `build/qa-verify-v`):** restart A/B (`TOTK_CONTACT_SOFT=0` vs `1`) 2× zoomed crops around Link's feet/grass/shield show zero acne and zero halos (`gpu_ms 2.934 ms` soft vs `3.148 ms` legacy).
 - **V5 — Auto-preset ladder:** **PASS (2026-12-24, `build/qa-v5v6`):** with `auto_budget=100` (`1.00 ms`), ladder reported `preset_auto=1`, `preset_auto_ms=2.613 ms`, and cleanly stepped Ultra (`2`) → Balanced (`1`).
 - **V6 — Apply-mode staged:** **PASS live toggle (2026-12-24, `build/qa-v5v6`):** `apply_mode=0` toggled cleanly without mutating `totk.ini` and restored `1`.
 - **V7 — DLSS mode switching:** **PASS (2026-12-24, `build/qa-sweep`):** live `DLAA → Quality → DLAA` (`2560×1440 → 1704×960 → 2560×1440`) reused cached DLAA (`2` creates total), halved Overhaul cost (`gpu_ms 2.930 → 1.398`, `water_ms 0.426 → 0.175`), clean `debug15_quality.png`, and `415`-entry pass dump with **`0` NaNs, `0` Infs**.
