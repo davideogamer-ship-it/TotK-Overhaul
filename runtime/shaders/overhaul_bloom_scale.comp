@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, r11f_g11f_b10f) uniform image2D bloom_img;
+
+layout(push_constant) uniform Params {
+    vec4 cfg;   // x: width, y: height, z: scale (0.0..2.0), w: unused
+} pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.cfg.x) || px.y >= int(pc.cfg.y)) return;
+    vec3 c = imageLoad(bloom_img, px).rgb;
+    imageStore(bloom_img, px, vec4(max(c * pc.cfg.z, vec3(0.0)), 1.0));
+}

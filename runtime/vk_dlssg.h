@@ -18,6 +18,7 @@ void vk_dlssg_menu(int open);
 
 int  vk_dlssg_init_pre_instance(void);
 void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev);
+void vk_dlssg_release_device(void);
 void vk_dlssg_shutdown(void);
 
 // Vulkan interposer wrappers (1-line passthrough when !vk_dlssg_wanted())

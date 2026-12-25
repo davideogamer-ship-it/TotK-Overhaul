@@ -233,7 +233,8 @@ static void handle_cmd(char *line) {
             !strcmp(key, "TOTK_OVERHAUL_PRESET") || !strcmp(key, "TOTK_OVERHAUL_AUTO_PRESET") ||
             !strcmp(key, "TOTK_OVERHAUL_AUTO_BUDGET") || !strcmp(key, "TOTK_OVERHAUL_APPLY_MODE") ||
             !strcmp(key, "TOTK_OVERHAUL_LEXP") || !strcmp(key, "TOTK_OVERHAUL_SHADOW_GATE") ||
-            !strcmp(key, "TOTK_OVERHAUL_FOG") || !strcmp(key, "TOTK_OVERHAUL_VFX_OCCL")) {
+            !strcmp(key, "TOTK_OVERHAUL_FOG") || !strcmp(key, "TOTK_OVERHAUL_VFX_OCCL") ||
+            !strcmp(key, "TOTK_OVERHAUL_BLOOM")) {
             VkOverhaulCfg oc;
             vk_overhaul_get_cfg(&oc);
             if (!strcmp(key, "TOTK_OVERHAUL")) oc.enabled = atoi(val) != 0;
@@ -248,6 +249,7 @@ static void handle_cmd(char *line) {
                 oc.fog_on = oc.fog_strength > 0 ? 1 : 0;
             }
             else if (!strcmp(key, "TOTK_OVERHAUL_VFX_OCCL")) oc.vfx_occl = atoi(val);
+            else if (!strcmp(key, "TOTK_OVERHAUL_BLOOM")) oc.bloom_strength = atoi(val);
             else if (!strcmp(key, "TOTK_OVERHAUL_PRESET")) {
                 vk_overhaul_apply_preset(atoi(val), 0);
                 vk_overhaul_get_cfg(&oc);

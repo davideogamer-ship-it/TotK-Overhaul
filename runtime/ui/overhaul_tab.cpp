@@ -38,7 +38,7 @@ static const char *kDebugNames[] = {
     "9: G-Buffer 1 (Diffuse Albedo Linear)",
     "10: G-Buffer 3 (Normals / Mat RGB)",
     "11: G-Buffer 3 (Alpha Channel)",
-    "12: Phase 5 SSSR Reflections (Denoised)",
+    "12: SSSR Reflections (Denoised)",
     "13: G-Buffer Roughness + Wet Mask",
     "14: Object Class & Skin/Wet Gate Mask",
     "15: Water Mask & Water SSR Reflections",
@@ -189,6 +189,8 @@ extern "C" void tab_overhaul(float scale) {
     section_header("Atmosphere & Post-Processing");
     if (effect_row("fog", "Volumetric Fog & Shafts", &cfg.fog_on, &cfg.fog_strength, 0, 100, "%d%%")) changed = true;
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
+    if (ImGui::SliderInt("Bloom Strength", &cfg.bloom_strength, 0, 200, "%d%% (100%% = vanilla)")) changed = true;
+    ImGui::TextDisabled("Scales TotK's HDR bloom live pre-tonemap across MainField, Sky, Shrines, and Depths (0%% = off).");
     if (effect_row("lexp", "Local Exposure (post-DLAA)", &cfg.lexp_on, &cfg.lexp_strength, 0, 100, "%d%%")) changed = true;
     ImGui::TextDisabled("Bilateral local EV vs fixed mid-grey, +-1 EV clamp; off by default (OoT ships its version disabled).");
     if (ImGui::SliderInt("VFX light occlusion", &cfg.vfx_occl, 0, 100, "%d%%")) changed = true;

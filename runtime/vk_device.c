@@ -563,7 +563,7 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vk_dlssg_device_wait_idle(g_vk.device);
     if (g_vk.device) vk_fg_release();
-    if (g_vk.device) vk_dlssg_shutdown();
+    if (g_vk.device) vk_dlssg_release_device();
     if (g_vk.device) fsr3_release();
     if (g_vk.device) vk_ffx_release();
     if (g_vk.device) vk_xess_release();
@@ -581,6 +581,7 @@ static void destroy_all(void) {
         if (f) f(g_vk.instance, g_vk.messenger, NULL);
     }
     if (g_vk.instance) vk_dlssg_destroy_instance(g_vk.instance);
+    vk_dlssg_shutdown();
     g_errors_total += g_vk.validation_errors;
     memset(&g_vk, 0, sizeof g_vk);
 }

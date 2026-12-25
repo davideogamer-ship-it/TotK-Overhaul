@@ -392,6 +392,8 @@ static struct {
     // frame generation (vk_fg.cpp): without an upscaler the scene is followed for it alone ("frame generation" below)
     int fg;                      // frame generation follows the scene this frame (vk_fg_wanted), read at each present
     int bloom;                   // this frame: the bloom chain began after the scene ended
+    VkExecTarget bloom_t;        // this frame's 320x180 bloom mip target (level 1)
+    int bloom_seen, bloom_scaled;// this frame: level 1 bloom target seen / scaled pre-tonemap
     int hud, hud_wait, fin, gen; // this frame: the picture before the HUD was taken / hud_t is the scaling pass's
                                  // target and its scaling draw came / the copy into the window texture came / the
                                  // generation ran (vk_dlaa_sub_end)
@@ -1903,6 +1905,17 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         *j = (VkExecJob){.kind = VK_JOB_LOCAL_EXPOSURE};
         return 1;
     }
+    if (D.armed && D.ended && !D.bloom_scaled && ex->pass_ncolor == 1 && !z->image &&
+        c->image && c->level == 1 && scene_color(c->format) && c->width >= 80 && c->width <= 320 && !c->is3d) {
+        D.bloom_t = *c;
+        D.bloom_seen = 1;
+    }
+    if (D.bloom_seen && !D.bloom_scaled && ex->pass_ncolor == 1 && c->image && scene_color(c->format) &&
+        c->width == D.color.width && c->height == D.color.height && !c->level && vk_overhaul_want_bloom_scale()) {
+        D.bloom_scaled = 1;
+        *j = (VkExecJob){.kind = VK_JOB_BLOOM_SCALE, .scene = D.bloom_t};
+        return 1;
+    }
     if (!track() || D.done) return 0;
     // The G-buffer: several colour targets with a D32F depth of at least DLAA_SCENE_MIN_W wide. Only the light target drawn after it
     // arms the frame; at night the game draws into the light target alone with the scene depth before the G-buffer too,
@@ -2223,6 +2236,10 @@ void vk_dlaa_exec(VkExec *ex, const VkExecJob *j) {
         vk_overhaul_local_exposure_exec(ex, &D.color);
         return;
     }
+    if (j->kind == VK_JOB_BLOOM_SCALE) {
+        vk_overhaul_bloom_scale_exec(ex, &t);
+        return;
+    }
     if (j->kind == VK_JOB_DLSS_MASK) {   // the motion depth, then (DLSS, FSR) the reactive mask's copy
         depth_snapshot(ex);
         if (dl_active()) mask_snapshot(ex, &t);
@@ -2310,7 +2327,7 @@ void vk_dlaa_frame(void) {
     vk_fg_frame();
     vk_dlssg_frame_begin();
     int fg = vk_fg_wanted() || vk_dlssg_running();
-    D.bloom = D.hud = D.hud_wait = D.fin = D.fin_scan = D.gen = D.fg_mv_ok = 0;
+    D.bloom = D.bloom_seen = D.bloom_scaled = D.hud = D.hud_wait = D.fin = D.fin_scan = D.gen = D.fg_mv_ok = 0;
     if (on != D.on || fg != D.fg) {
         if (on != D.on)
             rt_log("dlaa: %s%s%s", on ? "on" : "off", on && fsr ? " with " : "",

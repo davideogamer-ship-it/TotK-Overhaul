@@ -479,15 +479,25 @@ extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) {
     rt_log("dlssg: native 2x DLSS-G ready (Reflex=%d, live toggle enabled)", (int)(r_rf == sl::Result::eOk));
 }
 
-extern "C" void vk_dlssg_shutdown(void) {
+extern "C" void vk_dlssg_release_device(void) {
     if (!G.sl_inited) return;
+    plat_mutex_lock(&G.lk);
+    int was_active = G.active;
+    G.active = 0;
+    G.rec_token = nullptr;
+    G.ready_token = nullptr;
+    plat_mutex_unlock(&G.lk);
     destroy_hudless();
     destroy_scene_copies();
-    if (G.active && G.slFreeResources) {
+    if (was_active && G.slFreeResources) {
         sl::ViewportHandle vp(0);
         G.slFreeResources(sl::kFeatureDLSS_G, vp);
     }
-    G.active = 0;
+}
+
+extern "C" void vk_dlssg_shutdown(void) {
+    if (!G.sl_inited) return;
+    vk_dlssg_release_device();
     if (G.slShutdown) G.slShutdown();
     G.sl_inited = 0;
 }
@@ -941,6 +951,7 @@ extern "C" int vk_dlssg_presented_mult(void) { return 1; }
 extern "C" void vk_dlssg_menu(int open) { (void)open; }
 extern "C" int vk_dlssg_init_pre_instance(void) { return 0; }
 extern "C" void vk_dlssg_post_device(VkPhysicalDevice phys, VkDevice dev) { (void)phys; (void)dev; }
+extern "C" void vk_dlssg_release_device(void) {}
 extern "C" void vk_dlssg_shutdown(void) {}
 extern "C" VkResult vk_dlssg_create_instance(const VkInstanceCreateInfo *ci, VkInstance *out) { return vkCreateInstance(ci, NULL, out); }
 extern "C" void vk_dlssg_destroy_instance(VkInstance inst) { vkDestroyInstance(inst, NULL); }

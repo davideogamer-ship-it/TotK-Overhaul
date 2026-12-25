@@ -27,6 +27,7 @@ typedef struct {
     int skin_strength;  // 0..100 (%)
     int fog_strength;   // 0..100 (%)
     int dof_strength;   // 0..100 (%) (default 45, gated by dof_on)
+    int bloom_strength; // 0..200 (%): scales TotK's HDR bloom pre-tonemap (100 = vanilla, 0 = off)
     int lod_bias_100;   // -100..0 (hundredths of a mip level, default -50 = -0.50)
     int debug_view;     // 0=Off, 1..11=Phase3/4, 12=SSSR, 13=Roughness+Wet, 14=ClassMask, 15=WaterSSR, 16=SunVis, 17=EnvCube
     // Per-effect ON/OFF toggles (preserve slider values when toggled off; 0.00 ms GPU bypass)
@@ -101,6 +102,8 @@ int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTa
 void vk_overhaul_vfx_gi_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView pre_vfx_v);
 int  vk_overhaul_want_local_exposure(void);
 void vk_overhaul_local_exposure_exec(VkExec *ex, const VkExecTarget *color);
+int  vk_overhaul_want_bloom_scale(void);
+void vk_overhaul_bloom_scale_exec(VkExec *ex, const VkExecTarget *bloom);
 void vk_overhaul_release(void);
 
 #ifdef __cplusplus

@@ -12,6 +12,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "vk_dlssg.h"
+#include "overhaul_bloom_scale_spv.h"
 #include "overhaul_color_pyr_spv.h"
 #include "overhaul_composite_spv.h"
 #include "overhaul_dof_spv.h"
@@ -109,7 +110,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 // be updated together with this table.
 typedef struct {
     int ao_strength, ao_radius_cm, ssil_strength, gi_strength, ssr_strength;
-    int water_strength, wet_strength, skin_strength, fog_strength, dof_strength;
+    int water_strength, wet_strength, skin_strength, fog_strength, dof_strength, bloom_strength;
     int lod_bias_100;
     int ao_on, ssil_on, gi_on, ssr_on, water_on, vfx_on, wet_on, skin_on, fog_on, dof_on;
     // Shadow stack (base-game PCSS/contact + overhaul gate/vis). Costs at
@@ -125,23 +126,23 @@ static const OvhPreset kPresets[5] = {
     // Performance (~1.6 ms @ 1440p + stock shadows): Half-Res 3x5 AO/SSIL/GI,
     // SSSR/Wet/Skin/DoF OFF, PCSS stock single-compare (on=0), base contact
     // OFF, gate off (no vis build at all). Fastest clean floor.
-    {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0,
+    {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, 100, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0,
      0, 0, 1, 0, 0, 0, 0, 0, 60, 0, 100},
     // Balanced (~1.9 ms @ 1440p): Half-Res 3x5 AO + Full Suite, DoF OFF,
     // PCSS 40 stock radii, contact 50 soft, gate 75 (vis built).
-    {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+    {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, 100, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
      40, 50, 1, 0, 0, 1, 1, 75, 50, 1, 100},
     // Ultra (~2.9 ms @ 1440p, Default): Full-Res 2x4 AO + Full Suite,
     // PCSS 60 search 6/maxR 7, contact 60 soft, gate 100 + vis contact 60.
-    {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+    {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, 100, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
      60, 60, 1, 7, 6, 1, 1, 100, 60, 1, 100},
     // Max (~3.7 ms @ 1440p): Full-Res 3x5 AO + 20-Step SSSR, DoF OFF,
     // PCSS 100 search 8/maxR 9, contact 80 soft, gate 100 + vis contact 80.
-    {82, 125, 95, 95, 95, 95, 45, 50, 55, 45, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+    {82, 125, 95, 95, 95, 95, 45, 50, 55, 45, 100, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
      100, 80, 1, 9, 8, 1, 1, 100, 80, 1, 100},
     // Cinematic (~3.9 ms @ 1440p): Max tier + rich atmosphere + Bokeh DoF ON,
     // PCSS 120 search 10/maxR 11, contact 80 soft, gate 100 + vis contact 80.
-    {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, 100, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
      120, 80, 1, 11, 10, 1, 1, 100, 80, 1, 100},
 };
 static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
@@ -152,6 +153,7 @@ static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     c->ssr_strength = pr->ssr_strength; c->water_strength = pr->water_strength;
     c->wet_strength = pr->wet_strength; c->skin_strength = pr->skin_strength;
     c->fog_strength = pr->fog_strength; c->dof_strength = pr->dof_strength;
+    c->bloom_strength = pr->bloom_strength;
     c->lod_bias_100 = pr->lod_bias_100;
     c->ao_on = pr->ao_on; c->ssil_on = pr->ssil_on; c->gi_on = pr->gi_on;
     c->ssr_on = pr->ssr_on; c->water_on = pr->water_on; c->vfx_on = pr->vfx_on;
@@ -192,9 +194,9 @@ static struct {
 
     int tried, ok, gbuf_logged;
     PFN_vkCmdPushDescriptorSetKHR push;
-    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis, dsl_cpyr, dsl_env_upd, dsl_env_pre;
-    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis, lay_cpyr, lay_env_upd, lay_env_pre;
-    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis, pipe_cpyr, pipe_env_upd, pipe_env_pre;
+    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis, dsl_cpyr, dsl_env_upd, dsl_env_pre, dsl_bloom;
+    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis, lay_cpyr, lay_env_upd, lay_env_pre, lay_bloom;
+    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis, pipe_cpyr, pipe_env_upd, pipe_env_pre, pipe_bloom;
     VkSampler samp_nearest, samp_linear, samp_trilinear;
 
     OvhTarget ao_t;             // Half-res (Balanced) or Full-res (Ultra/Max) RGBA16F
@@ -282,6 +284,7 @@ static struct {
         .skin_strength = 40,
         .fog_strength = 45,
         .dof_strength = 45,
+        .bloom_strength = 100,
         .lod_bias_100 = -50,
         .debug_view = 0,
         .ao_on = 1,
@@ -340,6 +343,7 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_SKIN")) != NULL) O.cfg.skin_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_FOG")) != NULL) O.cfg.fog_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_DOF")) != NULL) O.cfg.dof_strength = clampi(atoi(s), 0, 100);
+    if ((s = cfg_get("TOTK_OVERHAUL_BLOOM")) != NULL) O.cfg.bloom_strength = clampi(atoi(s), 0, 200);
     if ((s = cfg_get("TOTK_OVERHAUL_LOD_BIAS")) != NULL) O.cfg.lod_bias_100 = clampi(atoi(s), -100, 0);
     if ((s = cfg_get("TOTK_OVERHAUL_AUTO_PRESET")) != NULL) O.cfg.auto_preset = atoi(s) != 0;
     if ((s = cfg_get("TOTK_OVERHAUL_AUTO_BUDGET")) != NULL) O.cfg.auto_budget_100 = clampi(atoi(s), 30, 1000);
@@ -407,6 +411,7 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->skin_strength); cfg_set("TOTK_OVERHAUL_SKIN", buf);
     snprintf(buf, sizeof buf, "%d", c->fog_strength); cfg_set("TOTK_OVERHAUL_FOG", buf);
     snprintf(buf, sizeof buf, "%d", c->dof_strength); cfg_set("TOTK_OVERHAUL_DOF", buf);
+    snprintf(buf, sizeof buf, "%d", c->bloom_strength); cfg_set("TOTK_OVERHAUL_BLOOM", buf);
     snprintf(buf, sizeof buf, "%d", c->lod_bias_100); cfg_set("TOTK_OVERHAUL_LOD_BIAS", buf);
     snprintf(buf, sizeof buf, "%u", flags); cfg_set("TOTK_OVERHAUL_FLAGS", buf);
     snprintf(buf, sizeof buf, "%d", c->auto_preset); cfg_set("TOTK_OVERHAUL_AUTO_PRESET", buf);
@@ -466,6 +471,7 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.skin_strength = clampi(c.skin_strength, 0, 100);
     c.fog_strength = clampi(c.fog_strength, 0, 100);
     c.dof_strength = clampi(c.dof_strength, 0, 100);
+    c.bloom_strength = clampi(c.bloom_strength, 0, 200);
     c.lod_bias_100 = clampi(c.lod_bias_100, -100, 0);
     c.debug_view = clampi(c.debug_view, 0, 17);
     c.ao_on = c.ao_on ? 1 : 0;
@@ -1359,6 +1365,7 @@ static int init_overhaul(VkCtx *c) {
         {"SI",          overhaul_color_pyr_spv,    sizeof overhaul_color_pyr_spv,    &O.dsl_cpyr,    &O.lay_cpyr,     &O.pipe_cpyr},
         {"SSSIU",       overhaul_env_update_spv,   sizeof overhaul_env_update_spv,   &O.dsl_env_upd, &O.lay_env_upd,  &O.pipe_env_upd},
         {"SI",          overhaul_env_prefilter_spv, sizeof overhaul_env_prefilter_spv, &O.dsl_env_pre, &O.lay_env_pre, &O.pipe_env_pre},
+        {"I",           overhaul_bloom_scale_spv,   sizeof overhaul_bloom_scale_spv,   &O.dsl_bloom,   &O.lay_bloom,   &O.pipe_bloom},
     };
     int pipes_ok = 1;
     for (size_t pi = 0; pi < sizeof kPipes / sizeof kPipes[0] && pipes_ok; pi++) {
@@ -1394,7 +1401,7 @@ static int init_overhaul(VkCtx *c) {
     qci.queryCount = OVH_QRING_FRAMES * OVH_QRING_QPF;
     if (vkCreateQueryPool(c->device, &qci, NULL, &O.qring) != VK_SUCCESS) O.qring = VK_NULL_HANDLE;
 
-    rt_log("vk_overhaul: initialized (Phase 4: XeGTAO+SSIL, 8 MiB L2-Resident World-Space GI Cache, G-Buffer Albedo, VolFog, ts_period=%.2f ns)", O.ts_period_ns);
+    rt_log("vk_overhaul: initialized (XeGTAO+SSIL, 8 MiB L2-Resident World-Space GI Cache, G-Buffer Albedo, VolFog, ts_period=%.2f ns)", O.ts_period_ns);
     return O.ok = 1;
 }
 
@@ -2152,6 +2159,11 @@ int vk_overhaul_want_local_exposure(void) {
     return O.ok && O.frame_ready && O.cfg.enabled && O.cfg.lexp_on && O.cfg.lexp_strength > 0 && O.cfg.debug_view == 0 && O.pipe_lexp;
 }
 
+int vk_overhaul_want_bloom_scale(void) {
+    load_cfg_once();
+    return O.ok && O.cfg.enabled && O.cfg.bloom_strength != 100 && O.cfg.debug_view == 0 && O.pipe_bloom;
+}
+
 int vk_overhaul_water_exec(VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth, VkImageView depth_v, VkImageView dlss_mask_v, uint64_t cam_addr, float jx, float jy) {
     load_cfg_once();
     VkOverhaulCfg cfg;
@@ -2736,6 +2748,48 @@ void vk_overhaul_local_exposure_exec(VkExec *ex, const VkExecTarget *color) {
     vk_exec_draw_new_cb(ex);
 }
 
+void vk_overhaul_bloom_scale_exec(VkExec *ex, const VkExecTarget *bloom) {
+    if (!vk_overhaul_want_bloom_scale() || !bloom || !bloom->img) return;
+    if (bloom->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) return;
+    if (!(bloom->img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return;
+
+    VkOverhaulCfg cfg;
+    vk_overhaul_get_cfg(&cfg);
+    VkImageView bv = vk_exec_target_view(bloom->img, bloom->format, VK_IMAGE_VIEW_TYPE_2D,
+                                         VK_IMAGE_ASPECT_COLOR_BIT, bloom->level, bloom->base_layer, 1, 0);
+    if (!bv) return;
+
+    vk_exec_barrier(ex);
+    VkCommandBuffer cb = ex->cb;
+    uint32_t w = bloom->width, h = bloom->height;
+    float pc[4] = {(float)w, (float)h, (float)cfg.bloom_strength * 0.01f, 0.0f};
+    VkDescriptorImageInfo di = {VK_NULL_HANDLE, bv, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .pImageInfo = &di,
+    };
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_bloom);
+    rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_bloom, 0, 1, &wr);
+    vkCmdPushConstants(cb, O.lay_bloom, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+
+    vk_texture_storage_written(bloom->img);
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+    };
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &dep);
+    ex->recorded += 6;
+    vk_exec_draw_new_cb(ex);
+}
+
 void vk_overhaul_release(void) {
     VkCtx *c = vk_ctx();
     if (!c || !O.tried) return;
@@ -2788,6 +2842,7 @@ void vk_overhaul_release(void) {
     if (O.pipe_cpyr) vkDestroyPipeline(c->device, O.pipe_cpyr, NULL);
     if (O.pipe_env_upd) vkDestroyPipeline(c->device, O.pipe_env_upd, NULL);
     if (O.pipe_env_pre) vkDestroyPipeline(c->device, O.pipe_env_pre, NULL);
+    if (O.pipe_bloom) vkDestroyPipeline(c->device, O.pipe_bloom, NULL);
     if (O.lay_ao) vkDestroyPipelineLayout(c->device, O.lay_ao, NULL);
     if (O.lay_vol) vkDestroyPipelineLayout(c->device, O.lay_vol, NULL);
     if (O.lay_comp) vkDestroyPipelineLayout(c->device, O.lay_comp, NULL);
@@ -2806,6 +2861,7 @@ void vk_overhaul_release(void) {
     if (O.lay_cpyr) vkDestroyPipelineLayout(c->device, O.lay_cpyr, NULL);
     if (O.lay_env_upd) vkDestroyPipelineLayout(c->device, O.lay_env_upd, NULL);
     if (O.lay_env_pre) vkDestroyPipelineLayout(c->device, O.lay_env_pre, NULL);
+    if (O.lay_bloom) vkDestroyPipelineLayout(c->device, O.lay_bloom, NULL);
     if (O.dsl_ao) vkDestroyDescriptorSetLayout(c->device, O.dsl_ao, NULL);
     if (O.dsl_vol) vkDestroyDescriptorSetLayout(c->device, O.dsl_vol, NULL);
     if (O.dsl_comp) vkDestroyDescriptorSetLayout(c->device, O.dsl_comp, NULL);
@@ -2824,6 +2880,7 @@ void vk_overhaul_release(void) {
     if (O.dsl_cpyr) vkDestroyDescriptorSetLayout(c->device, O.dsl_cpyr, NULL);
     if (O.dsl_env_upd) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_upd, NULL);
     if (O.dsl_env_pre) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_pre, NULL);
+    if (O.dsl_bloom) vkDestroyDescriptorSetLayout(c->device, O.dsl_bloom, NULL);
     if (O.samp_nearest) vkDestroySampler(c->device, O.samp_nearest, NULL);
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
     if (O.samp_trilinear) vkDestroySampler(c->device, O.samp_trilinear, NULL);
@@ -2833,8 +2890,8 @@ void vk_overhaul_release(void) {
     O.qpool2 = VK_NULL_HANDLE;
     O.qring = VK_NULL_HANDLE;
     O.q2_w_primed = O.q2_v_primed = O.q2_l_primed = 0;
-    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = O.pipe_cpyr = O.pipe_env_upd = O.pipe_env_pre = VK_NULL_HANDLE;
-    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = O.lay_cpyr = O.lay_env_upd = O.lay_env_pre = VK_NULL_HANDLE;
-    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = O.dsl_cpyr = O.dsl_env_upd = O.dsl_env_pre = VK_NULL_HANDLE;
+    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = O.pipe_cpyr = O.pipe_env_upd = O.pipe_env_pre = O.pipe_bloom = VK_NULL_HANDLE;
+    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = O.lay_cpyr = O.lay_env_upd = O.lay_env_pre = O.lay_bloom = VK_NULL_HANDLE;
+    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = O.dsl_cpyr = O.dsl_env_upd = O.dsl_env_pre = O.dsl_bloom = VK_NULL_HANDLE;
     O.samp_nearest = O.samp_linear = O.samp_trilinear = VK_NULL_HANDLE;
 }

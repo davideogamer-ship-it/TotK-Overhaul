@@ -132,13 +132,8 @@ void main() {
                 }
             }
         }
-        // Particle-free opaque glowing held items (160 band: fused gems, Star Fragments, Zonai lights)
-        // DISABLED (Phase 15): seeding moving held items into the quarter-res
-        // vfx_out reseeds them every frame; vfx_apply then scatters/reflects
-        // that energy with per-frame cell jitter - visible shimmer/ghosting
-        // around a swinging sword, worst over water (Part B reflections).
-        // Held items are opaque geometry the game already lights; particle
-        // (delta-based) seeding above is unaffected.
+        // Opaque glowing held items are intentionally excluded from quarter-res VFX seeding
+        // to avoid per-frame shimmer/ghosting over water reflections.
         float cl = dot(cand, vec3(0.2126, 0.7152, 0.0722));
         if (cl > best_luma) {
             best_luma = cl;
