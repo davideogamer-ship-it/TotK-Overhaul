@@ -19,7 +19,7 @@ OVERHAUL_GICAM_PREFIX(6)
 #define OVERHAUL_HAS_VIEW_POS_GIUBO 1
 #include "overhaul_depth.glsl"
 layout(binding = 7, std430) buffer VfxFlag {
-    uvec4 flag; // .x = 1u if any active VFX pixel was found this frame
+    uvec4 flag; // .x = 1u if active VFX pixel found, .y/.z = 8x8 tile bitmask (rows 0..3 / 4..7)
 } vfx_flag;
 
 layout(push_constant) uniform Params {
@@ -174,6 +174,15 @@ void main() {
     }
 
     vfx_flag.flag.x = 1u;
+    uint tx = clamp(uint(((float(gid.x) + 0.5) / pc.dims.x) * 8.0), 0u, 7u);
+    uint ty = clamp(uint(((float(gid.y) + 0.5) / pc.dims.y) * 8.0), 0u, 7u);
+    uint bit = ty * 8u + tx;
+    uint tmask = 1u << (bit & 31u);
+    if (bit < 32u) {
+        if ((vfx_flag.flag.y & tmask) == 0u) atomicOr(vfx_flag.flag.y, tmask);
+    } else {
+        if ((vfx_flag.flag.z & tmask) == 0u) atomicOr(vfx_flag.flag.z, tmask);
+    }
     imageStore(vfx_out, gid, vec4(rad, z));
 
     // Inject into 8 MiB World-Space GI Cache on 1/2 checkerboard (strictly excluding held items & Link!)

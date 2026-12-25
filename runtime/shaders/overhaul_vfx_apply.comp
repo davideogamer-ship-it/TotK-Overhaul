@@ -43,9 +43,22 @@ float decode_totk_roughness(vec4 g3, float obj_class, vec3 nW, float wet_strengt
     return r;
 }
 
+bool vfx_tiles_overlap(uint mask_lo, uint mask_hi, int tx0, int tx1, int ty0, int ty1) {
+    uint row_bits = ((1u << uint(tx1 - tx0 + 1)) - 1u) << uint(tx0);
+    uint box_lo = 0u;
+    uint box_hi = 0u;
+    for (int ty = ty0; ty <= ty1; ty++) {
+        if (ty < 4) box_lo |= (row_bits << uint(ty * 8));
+        else        box_hi |= (row_bits << uint((ty - 4) * 8));
+    }
+    return ((mask_lo & box_lo) | (mask_hi & box_hi)) != 0u;
+}
+
 void main() {
     // Instant uniform warp early-out when no glowing particles/beams/flames exist on screen
     if (vfx_flag.flag.x == 0u) return;
+    uint vfx_lo = vfx_flag.flag.y;
+    uint vfx_hi = vfx_flag.flag.z;
 
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
@@ -95,6 +108,12 @@ void main() {
     // --- Part A: Same-Frame Local VFX Direct-Light Scatter onto Nearby Geometry (Grass, Walls, Link) ---
     if (!is_water && !is_sky_op && z_cur < 85.0 && pc.cfg.z > 0.001) {
         float rad_scale = clamp(8.0 / max(z_cur, 2.0), 0.55, 1.45);
+        vec2 r_max_uv = vec2((6.0 + 7.0 * 5.2) * rad_scale + 4.0) * pc.size.zw;
+        int tx0 = clamp(int(floor((uv.x - r_max_uv.x) * 8.0)), 0, 7);
+        int tx1 = clamp(int(floor((uv.x + r_max_uv.x) * 8.0)), 0, 7);
+        int ty0 = clamp(int(floor((uv.y - r_max_uv.y) * 8.0)), 0, 7);
+        int ty1 = clamp(int(floor((uv.y + r_max_uv.y) * 8.0)), 0, 7);
+        if (vfx_tiles_overlap(vfx_lo, vfx_hi, tx0, tx1, ty0, ty1)) {
         vec3 vfx_scatter = vec3(0.0);
         float base_ang = noise_a * 6.2831853;
         for (int i = 0; i < 8; i++) {
@@ -132,7 +151,7 @@ void main() {
                     float mz = lin_to_z(md);
                     float mdist = -mq.z;
                     float eps = 0.06 + mdist * 0.015;
-                    if (mz < mdist - eps) occ_min = 0.0;
+                    if (mz < mdist - eps) { occ_min = 0.0; break; }
                 }
                 occl = mix(1.0, mix(0.12, 1.0, occ_min), occl_s);
             }
@@ -147,11 +166,12 @@ void main() {
             if (pc.pad2.y > 0.5) vgate = mix(1.0, 0.35 + 0.65 * clamp(textureLod(vis_buf, uv, 0.0).b, 0.0, 1.0), 0.6);
             add_light += (vfx_scatter / 8.0) * alb * (1.35 * min(pc.cfg.z, 1.5)) * vgate;
         }
+        }
     }
 
     // --- Part B: Post-Particle Water & Glossy Wet-Stone VFX Reflections (24-step L1-cached quarter-res march) ---
     bool want_water_refl = is_water && (pc.cfg.x > 0.001);
-    bool want_gloss_refl = !is_water && have_g3 && (roughness < 0.55) && (pc.cfg.y > 0.001) && (z_cur < 75.0);
+    bool want_gloss_refl = !is_water && have_g3 && (roughness < 0.42) && (pc.cfg.y > 0.001) && (z_cur < 55.0);
     if (want_water_refl || want_gloss_refl) {
         vec3 R = reflect(-v, n);
         if (dot(R, n) > 0.01) {
@@ -178,15 +198,23 @@ void main() {
                 vec2 uv_end = mix(uv0, uv1, t_clip);
                 float invZ_end = mix(invZ0, invZ1, t_clip);
 
+                vec2 rmin = min(uv0, uv_end);
+                vec2 rmax = max(uv0, uv_end);
+                int rtx0 = clamp(int(floor((rmin.x - 0.01) * 8.0)), 0, 7);
+                int rtx1 = clamp(int(floor((rmax.x + 0.01) * 8.0)), 0, 7);
+                int rty0 = clamp(int(floor((rmin.y - 0.01) * 8.0)), 0, 7);
+                int rty1 = clamp(int(floor((rmax.y + 0.01) * 8.0)), 0, 7);
+
+                if (vfx_tiles_overlap(vfx_lo, vfx_hi, rtx0, rtx1, rty0, rty1)) {
                 vec3 vfx_refl = vec3(0.0);
                 float best_w = 0.0;
                 float far_z = gi_ubo.proj_info.z;
                 float vstep_y = pc.size.w * 2.5;
-                // Deterministic (jitter-free!) 48-step march + strict emitter depth + neighbor support (zero pillars/dots)
-                const int STEPS = 48;
+                // Deterministic (jitter-free!) 24-step march + strict emitter depth + neighbor support (zero pillars/dots)
+                const int STEPS = 24;
                 for (int i = 1; i <= STEPS; i++) {
                     float frac = (float(i) - 0.5) / float(STEPS);
-                    float s = mix(0.015, 1.0, pow(frac, 1.15));
+                    float s = mix(0.015, 1.0, frac * (0.85 + 0.15 * frac));
                     vec2 suv = mix(uv0, uv_end, s);
                     float rz = 1.0 / mix(invZ0, invZ_end, s);
                     vec4 vt = textureLod(vfx_in, suv, 0.0);
@@ -228,6 +256,7 @@ void main() {
                         float gloss = (1.0 - roughness) * (1.0 - roughness);
                         add_light += vfx_refl * (fresnel * gloss * pc.cfg.y * best_w * 0.65);
                     }
+                }
                 }
             }
         }
