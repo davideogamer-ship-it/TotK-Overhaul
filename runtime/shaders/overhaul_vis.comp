@@ -29,7 +29,7 @@ layout(binding = 3) uniform sampler2D gbuf0;       // color[0] object class (dum
 OVERHAUL_GICAM_PREFIX(4)
 } gi_ubo;
 
-layout(binding = 5, rgba16f) uniform writeonly image2D vis_out;
+layout(binding = 5, rgba8) uniform writeonly image2D vis_out;
 
 layout(push_constant) uniform Params {
     vec4 proj;   // x: proj_x, y: proj_y, z: far, w: unused
@@ -81,6 +81,16 @@ void main() {
     bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
     vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
 
+    float reach = clamp(pc.cfg.y, 0.0, 1.0);
+    bool need_contact_geom = (reach > 0.001 && !is_sky && z < 35.0);
+    bool need_pn = (!is_sky && (pc.cfg.x > 0.5 || need_contact_geom));
+    vec3 p = vec3(0.0);
+    vec3 n0 = vec3(0.0, 0.0, 1.0);
+    if (need_pn) {
+        p = view_pos(uv, z);
+        n0 = receiver_normal(px, p, z);
+    }
+
     // --- .r: joint-bilateral upsample of the half-res cascade visibility ---
     // 2x2 footprint of half-res texels around this pixel, weighted by depth
     // similarity (relative) + normal similarity + footprint distance. Sky
@@ -90,8 +100,6 @@ void main() {
         if (is_sky) {
             casc = clamp(textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
         } else {
-            vec3 p = view_pos(uv, z);
-            vec3 n0 = receiver_normal(px, p, z);
             ivec2 hp = px >> 1;
             float ztol = max(0.08, z * 0.04);
             float acc = 0.0, wsum = 0.0;
@@ -133,11 +141,8 @@ void main() {
     // pass still darkens the game's own light in place, so nothing is
     // double-darkened.
     float contact = 1.0;
-    float reach = clamp(pc.cfg.y, 0.0, 1.0);
-    if (reach > 0.001 && !is_sky && z < 35.0) {   // fade already reaches 0 at 80 m; beyond 35 m contact is imperceptible -- skip the march entirely
-        vec3 p = view_pos(uv, z);
-        vec3 n = receiver_normal(px, p, z);
-        float lit = smoothstep(0.0, 0.3, dot(n, pc.light.xyz));
+    if (need_contact_geom && casc > 0.02) {   // skip already-shadowed pixels and >= 35 m where contact fade is 0
+        float lit = smoothstep(0.0, 0.3, dot(n0, pc.light.xyz));
         if (lit > 0.0) {
             float len = (0.6 + 2.4 * reach) * clamp(z / 10.0, 0.4, 3.0);
             float thick = 0.15 + z * 0.01;
@@ -145,6 +150,7 @@ void main() {
             float step_len = len / float(STEPS);
             float t = step_len * (0.25 + ign(vec2(px) + vec2(pc.cfg.z * 5.588238, pc.cfg.z * 11.17647)));
             float trans = 1.0;
+            bool has_g0 = ((gi_ubo.meta.w & 1u) != 0u);
             for (int i = 0; i < STEPS; i++, t += step_len) {
                 vec3 q = p + pc.light.xyz * t;
                 if (q.z >= -0.05) break;
@@ -153,21 +159,17 @@ void main() {
                 ivec2 qpx = ivec2(quv * pc.size.xy);
                 float qd = texelFetch(lin_depth, qpx, 0).x;
                 if (qd <= 0.0 || qd >= 0.995) continue;   // sky gap: no occluder
-                // Water / transparent surfaces never occlude (class check on
-                // the occluder texel when the class buffer is present).
-                if ((gi_ubo.meta.w & 1u) != 0u) {
-                    float oc = texelFetch(gbuf0, qpx, 0).g;
-                    if (oc > 0.251) continue;             // characters don't cast here (cascades own them)
-                }
                 float sz = lin_to_z(qd);
                 float delta = -q.z - sz;
                 if (delta > 0.02 + z * 0.002 && delta < thick) {
+                    // Water / transparent / character class check only on actual depth-hit candidates.
+                    if (has_g0 && texelFetch(gbuf0, qpx, 0).g > 0.251) continue;
                     float pen = clamp(delta / thick, 0.0, 1.0);
                     trans *= 1.0 - 0.55 * pen * (1.0 - float(i) / float(STEPS) * 0.5);
                     if (trans < 0.02) break;
                 }
             }
-            float fade = 1.0 - smoothstep(40.0, 80.0, z);
+            float fade = 1.0 - smoothstep(24.0, 35.0, z);
             contact = clamp(mix(1.0, trans, fade * lit * reach), 0.0, 1.0);
         }
     }

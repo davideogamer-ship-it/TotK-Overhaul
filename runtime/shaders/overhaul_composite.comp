@@ -405,8 +405,8 @@ void main() {
         // Floors keep ambient bounce/reflection alive in shadow: only the
         // sun-driven share is gated. strength 0 (or no sun target) = legacy.
         float sh_strength = clamp(gi_ubo.p5_extra[2], 0.0, 1.0);
-        float sun_vis_f = 1.0;
-        if (sh_strength > 0.001 && pc.opt.z > 0.5) sun_vis_f = clamp(((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a, 0.0, 1.0);
+        float sun_vis_raw = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
+        float sun_vis_f = (sh_strength > 0.001) ? clamp(sun_vis_raw, 0.0, 1.0) : 1.0;
         float gate_bounce = mix(1.0, 0.30 + 0.70 * sun_vis_f, sh_strength);
         float gate_spec = mix(1.0, 0.25 + 0.75 * sun_vis_f, sh_strength);
 
@@ -440,7 +440,7 @@ void main() {
 
             // Phase 7: Back-Lit Foliage & Grass Subsurface Translucency (g1_alpha > 0.50 = leaves/grass)
             if (g1_alpha > 0.50 && gi_ubo.sun_dir.w > -0.05 && z < 160.0) {
-                float vis = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
+                float vis = sun_vis_raw;
                 float sun_face = mix(0.25 + 0.75 * vis, vis, sh_strength);
                 float back_lit = pow(clamp(dot(-v, gi_ubo.sun_dir.xyz), 0.0, 1.0), 4.0) * sun_face;
                 float rim_trans = clamp(1.0 - ndotv, 0.0, 1.0) * vis;
@@ -482,7 +482,7 @@ void main() {
             if (gi_ubo.p5_cfg.z > 0.001 && (obj_class > 0.90 || (obj_class > 0.44 && obj_class < 0.56 && g1_alpha < 0.15))) {
                 float alb_luma = dot(surf_albedo, vec3(0.2126, 0.7152, 0.0722));
                 if (surf_albedo.r > surf_albedo.g * 1.08 && surf_albedo.g > surf_albedo.b * 1.05 && alb_luma > 0.08) {
-                    float vis = (pc.opt.z > 0.5) ? (((gi_ubo.meta.w & 16u) != 0u) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
+                    float vis = sun_vis_raw;
                     float wrap_rim = pow(1.0 - ndotv, 2.2) * mix(0.45 + 0.55 * vis, vis, sh_strength);
                     vec3 sss = vec3(1.0, 0.42, 0.25) * surf_albedo * (wrap_rim * 0.12 + dot(ssil_val, vec3(0.333)) * 0.06);
                     col += min(sss * gi_ubo.p5_cfg.z, vec3(0.10)) * (1.0 - 0.7 * emissive_protect);

@@ -1478,7 +1478,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     // debug view shows, only what the gates consume (meta bit4 still gates
     // consumer channel selection on vis_mode + gate > 0 below).
     int want_vis = ((cfg.vis_mode != 0 && cfg.shadow_gate > 0) || cfg.debug_view == 16) && O.pipe_vis;
-    if (want_vis && !ensure_target(c, &O.vis_t, j->scene.width, j->scene.height, "SunVis")) want_vis = 0;
+    if (want_vis && !ensure_target_fmt(c, &O.vis_t, j->scene.width, j->scene.height, VK_FORMAT_R8G8B8A8_UNORM, "SunVis")) want_vis = 0;
 
     O.stats.ao_w = ao_w; O.stats.ao_h = ao_h;
     O.stats.vol_w = vol_w; O.stats.vol_h = vol_h;
