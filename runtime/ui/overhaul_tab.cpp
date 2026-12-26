@@ -44,6 +44,7 @@ static const char *kDebugNames[] = {
     "15: Water Mask & Water SSR Reflections",
     "16: Unified Sun Visibility (lum=combined, R=contact, G=cascade shadow)",
     "17: Far-World / Sky HDR Cubemap Cache (equirectangular, magenta=unvisited)",
+    "18: Reactive Fog Fluid Sim (top-down 256x256 + env telemetry)",
 };
 
 static void section_header(const char *title) {
@@ -188,6 +189,17 @@ extern "C" void tab_overhaul(float scale) {
     // --- Section 3: Atmosphere & Post-Processing ---
     section_header("Atmosphere & Post-Processing");
     if (effect_row("fog", "Volumetric Fog & Shafts", &cfg.fog_on, &cfg.fog_strength, 0, 100, "%d%%")) changed = true;
+    {
+        bool rf = cfg.rfog_on != 0;
+        ImGui::Indent(28.0f);
+        ImGui::BeginDisabled(cfg.fog_on == 0);
+        if (ImGui::Checkbox("Reactive Ground Mist (2D Fluid Sim, biome & cave aware)", &rf)) {
+            cfg.rfog_on = rf ? 1 : 0;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::Unindent(28.0f);
+    }
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
     if (ImGui::SliderInt("Bloom Strength", &cfg.bloom_strength, 0, 200, "%d%% (100%% = vanilla)")) changed = true;
     ImGui::TextDisabled("Scales TotK's HDR bloom live pre-tonemap across MainField, Sky, Shrines, and Depths (0%% = off).");
@@ -266,7 +278,7 @@ extern "C" void tab_overhaul(float scale) {
     // --- Section 4: Diagnostics & Maintenance (Collapsible) ---
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Diagnostics & Maintenance")) {
-        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 18)) {
+        if (ImGui::Combo("Debug Buffer View", &cfg.debug_view, kDebugNames, 19)) {
             vk_overhaul_set_cfg(&cfg, 0); // don't persist debug view to totk.ini
         }
         ImGui::Spacing();

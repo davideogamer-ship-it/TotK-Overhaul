@@ -394,6 +394,7 @@ uint64_t frame_step_cap_ns(void);                          // with the real-time
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (TOTK_FPS_LIMIT, live)
+int frame_step_player_pos(float out_xyz[3]);               // Link world (x, y=alt, z=-map_y) in m; 0 before load / at origin
 double frame_step_now_s(void);                             // the step the game reads now (s): the one the frame being presented ran with
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)
 // In-launch A/B measurement: TOTK_AB=<seconds> splits the world clock (frame_step_world_us) into blocks of that much

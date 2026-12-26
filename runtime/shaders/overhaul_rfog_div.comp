@@ -1,0 +1,24 @@
+#version 450
+// Clean-room MIT 2D Reactive Volumetric Mist - Step 2: Velocity Divergence + Pressure Clear
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D mid_state;
+layout(binding = 1, r16f) uniform writeonly image2D div_out;
+layout(binding = 2, r16f) uniform writeonly image2D press_out;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(div_out);
+    if (px.x >= dim.x || px.y >= dim.y) return;
+
+    ivec2 mx = dim - ivec2(1);
+    vec2 vL = texelFetch(mid_state, clamp(px + ivec2(-1,  0), ivec2(0), mx), 0).xy;
+    vec2 vR = texelFetch(mid_state, clamp(px + ivec2( 1,  0), ivec2(0), mx), 0).xy;
+    vec2 vD = texelFetch(mid_state, clamp(px + ivec2( 0, -1), ivec2(0), mx), 0).xy;
+    vec2 vU = texelFetch(mid_state, clamp(px + ivec2( 0,  1), ivec2(0), mx), 0).xy;
+
+    float div = 0.5 * ((vR.x - vL.x) + (vU.y - vD.y));
+    if (isnan(div) || isinf(div)) div = 0.0;
+    imageStore(div_out, px, vec4(div, 0.0, 0.0, 0.0));
+    imageStore(press_out, px, vec4(0.0));
+}

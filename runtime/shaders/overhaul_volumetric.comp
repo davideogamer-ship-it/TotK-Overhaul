@@ -2,14 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "overhaul_common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-// Clean-room MIT Quarter-Resolution Volumetric Fog, Dual-Lobe Sun-Shafts & Spherical Point-Light Volumetrics
-// Phase 10: 12-step raymarch with 6-tap unshadowed spherical point-light volume scattering from GI emissives
-// (torches, campfires, lanterns, Brightblooms, shrines) + FP16 color accumulators (~0.08 ms at 640x360).
+// Clean-room MIT Quarter-Resolution Volumetric Fog, Dual-Lobe Sun-Shafts, Spherical Point-Light Volumetrics,
+// and 2D Reactive Fluid Ground Mist (isotropic fbm, dedicated near-field quadratic march, smoothed enclosure).
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D lin_depth;             // R32F linear depth (view_dist / far)
-layout(binding = 1) uniform sampler2D sun_vis;               // Half-res lighting target (.a = sun visibility)
-layout(binding = 2, rgba16f) uniform writeonly image2D vol_out;
+layout(binding = 1) uniform sampler2D sun_vis;               // Half-res lighting target (.a) or unified vis (.b)
+layout(binding = 2, rgba16f) uniform writeonly image2D vol_out; // .rgb = linear scatter, .a = view-space z (m)
 layout(binding = 3, std430) readonly buffer GiHashGrid {
     uvec4 cells[];
 } gi;
@@ -17,23 +16,53 @@ OVERHAUL_GICAM_PREFIX(4)
     vec4 sun_dir;
     vec4 env_tint;
 } gi_ubo;
+layout(binding = 5) uniform sampler2D rfog_state;            // 256x256 RGBA16F 2D fluid sim (vel.xy, density.z, wake.w)
+layout(binding = 6) uniform sampler2D encl_up;               // 1x1 R16F temporally smoothed overhead enclosure cover
 
 layout(push_constant) uniform Params {
-    vec4 proj;   // x: proj_x, y: proj_y, z: far_plane, w: fog_strength (0..1)
-    vec4 light;  // xyz: view-space dir toward sun, w: has_sun_vis
-    vec4 size;   // x: vol_w, y: vol_h, z: 1/vol_w, w: 1/vol_h
-    vec4 opt;    // x: frame_phase, y: unified vis active (0/1), zw: reserved
+    vec4 proj;       // x: proj_x, y: proj_y, z: far_plane, w: fog_strength (0..1)
+    vec4 light;      // xyz: view-space dir toward sun, w: has_sun_vis
+    vec4 size;       // x: vol_w, y: vol_h, z: 1/vol_w, w: 1/vol_h
+    vec4 opt;        // x: frame_phase, y: unified vis active (0/1), z: sim_time (s), w: has_encl (0/1)
+    vec4 rfog_box;   // x: origin_x, y: origin_z, z: 1.0/box_size (1/48), w: smooth_ground_y
+    vec4 rfog_cfg;   // x: base_density_mult, y: fog_height_m, z: cave_override_mult, w: eldin_allow (0 in Eldin, 1 elsewhere)
+    vec4 rfog_tint;  // rgb: biome mist tint, a: rfog_enabled (0/1)
+    vec4 rfog_extra; // x: wind_x, y: wind_z, z: debug_18 (1 if debug_view==18), w: in_world (0 on main menu/title)
 } pc;
 #define OVERHAUL_HAS_VIEW_POS_PC 1
 #include "overhaul_depth.glsl"
 
-
-
-
-
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
     return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5));
+}
+
+// Isotropic 2D hash value noise (no diagonal trig moire stripes).
+float vhash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = vhash21(i);
+    float b = vhash21(i + vec2(1.0, 0.0));
+    float c = vhash21(i + vec2(0.0, 1.0));
+    float d = vhash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float mist_wisp(vec3 wp, vec2 flow, float t) {
+    vec2 p = wp.xz * 0.22 - flow * t * 0.16 + vec2(wp.y * 0.08, -wp.y * 0.05);
+    float n1 = vnoise2(p);
+    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    vec2 p2 = (rot * p) * 2.13 + vec2(t * 0.09, -t * 0.07);
+    float n2 = vnoise2(p2);
+    float fbm = n1 * 0.65 + n2 * 0.35;
+    return mix(0.62, 1.28, fbm);
 }
 
 f16vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
@@ -63,34 +92,85 @@ void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
 
-    if (pc.proj.w <= 0.001) {
-        imageStore(vol_out, px, vec4(0.0));
+    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
+    // Read single pre-smoothed scalar enclosure cover from rfog_advect's 1x1 R16F buffer.
+    float encl_cover = (pc.opt.w > 0.5) ? clamp(texelFetch(encl_up, ivec2(0), 0).x, 0.0, 1.0) : 0.0;
+    float cave_blend = smoothstep(0.18, 0.82, encl_cover);
+    float eff_den = mix(pc.rfog_cfg.x, max(pc.rfog_cfg.x, pc.rfog_cfg.z), cave_blend) * pc.rfog_cfg.w;
+    // Low ankle-to-knee layer (~1.45 m in caves) so cave walls/ceilings stay razor-sharp.
+    float eff_h = mix(pc.rfog_cfg.y, 1.45, cave_blend);
+
+    // --- Debug View 18: top-down 256x256 reactive fluid-sim HUD + telemetry bars ---
+    if (pc.rfog_extra.z > 0.5) {
+        vec2 aspect = vec2(pc.size.x / max(pc.size.y, 1.0), 1.0);
+        vec2 panel_uv = (uv - vec2(0.5)) * aspect + vec2(0.5);
+        vec3 bg = vec3(0.03, 0.04, 0.06);
+
+        // Top-left 3 status bars: R=eff_den, G=encl_cover, B=eldin_allow
+        if (uv.y < 0.09 && uv.x < 0.28) {
+            if (uv.y < 0.03) bg = (uv.x < clamp(eff_den / 1.5, 0.0, 1.0) * 0.28) ? vec3(0.25, 0.90, 0.95) : vec3(0.08);
+            else if (uv.y < 0.06) bg = (uv.x < encl_cover * 0.28) ? vec3(0.95, 0.35, 0.25) : vec3(0.08);
+            else bg = (uv.x < pc.rfog_cfg.w * 0.28) ? vec3(0.35, 0.95, 0.45) : vec3(0.55, 0.12, 0.12);
+            imageStore(vol_out, px, vec4(bg, 1.0));
+            return;
+        }
+
+        if (all(greaterThanEqual(panel_uv, vec2(0.0))) && all(lessThanEqual(panel_uv, vec2(1.0)))) {
+            vec4 rf = textureLod(rfog_state, panel_uv, 0.0);
+            float den = clamp(rf.z / 1.25, 0.0, 1.0);
+            float spd = clamp(length(rf.xy) * 0.18, 0.0, 1.0);
+            float wake = clamp(rf.w, 0.0, 1.0);
+
+            vec3 col = mix(vec3(0.03, 0.06, 0.14), vec3(0.35, 0.85, 0.98), den);
+            col += vec3(0.95, 0.45, 0.18) * spd;
+            col += vec3(0.75, 0.22, 0.85) * wake * 0.6;
+
+            vec2 g = abs(fract(panel_uv * 8.0) - 0.5);
+            if (g.x > 0.49 || g.y > 0.49) col = mix(col, vec3(0.25, 0.35, 0.45), 0.35);
+
+            vec2 link_p = abs(panel_uv - vec2(0.5));
+            if ((link_p.x < 0.005 && link_p.y < 0.045) || (link_p.y < 0.005 && link_p.x < 0.045)) {
+                col = vec3(0.15, 1.0, 0.25);
+            }
+            bg = col;
+        }
+        imageStore(vol_out, px, vec4(bg, 1.0));
         return;
     }
 
-    vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
     float d0 = textureLod(lin_depth, uv, 0.0).x;
+    if (isnan(d0) || isinf(d0)) d0 = 1.0;
     bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
-    float z = is_sky ? 140.0 : min(gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w), 140.0);
+    float z = is_sky ? 140.0 : clamp(gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w), 0.05, 140.0);
 
-    // < 2.4 m foreground guard so Link & near geometry never wash out
+    // Suppress all volumetric fog on title / main menu / loading screens (in_world == 0).
+    if (pc.proj.w <= 0.001 || pc.rfog_extra.w < 0.5) {
+        imageStore(vol_out, px, vec4(0.0, 0.0, 0.0, z));
+        return;
+    }
+
+    // < 2.4 m foreground guard for global shafts/haze so Link & near geometry never wash out
     float fg_guard = smoothstep(2.4, 16.0, z);
-    // opt.y: sun_vis sampler holds the unified vis buffer (.b combined,
-    // full-res); otherwise the raw half-res target (.a). Legacy when 0.
     float vis = (pc.light.w > 0.5) ? ((pc.opt.y > 0.5) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
 
     vec3 ray_base = view_pos(uv, 1.0);
     vec3 vdir = normalize(ray_base);
     vec3 vdirW = normalize(gi_ubo.cam_right.xyz * vdir.x + gi_ubo.cam_up.xyz * vdir.y + gi_ubo.cam_back.xyz * vdir.z);
     float cos_sun = dot(vdir, normalize(pc.light.xyz));
-    // Dual-lobe Henyey-Greenstein Mie phase (capped core peak to prevent outdoor bloom white-out)
     float phase = 0.65 * min(hg_phase(cos_sun, 0.78), 1.35) + 0.35 * hg_phase(cos_sun, 0.28);
 
-    float jitter = ign(vec2(px) + vec2(pc.opt.x * 5.588238, pc.opt.x * 11.17647));
+    vec3 sp_end = ray_base * z;
+    vec3 wEnd = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp_end.x + gi_ubo.cam_up.xyz * sp_end.y + gi_ubo.cam_back.xyz * sp_end.z;
+
+    // Non-diagonal per-pixel hash jitter (avoids IGN 52.98 deg diagonal banding in quarter-res fog).
+    float jitter = vhash21(vec2(px) + vec2(pc.opt.x * 3.17, pc.opt.x * 7.53));
     float shaft = 0.0;
     f16vec3 local_vol = f16vec3(0.0hf);
     bool do_gi_vol = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
-    float cave_mask = 1.0 - clamp(vis, 0.0, 1.0);
+    float cave_mask = max(1.0 - clamp(vis, 0.0, 1.0), cave_blend);
+
+    f16vec3 env_rgb = (gi_ubo.env_tint.a > 0.01) ? f16vec3(gi_ubo.env_tint.rgb) : f16vec3(1.0hf, 0.90hf, 0.72hf);
+    float env_scale = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.a : 1.0;
 
     vec3 sun_dir_v = normalize(pc.light.xyz);
     const int STEPS = 12;
@@ -100,9 +180,6 @@ void main() {
         if (pc.light.w > 0.5) {
             float svis;
             if (pc.opt.y > 0.5) {
-                // 3D-correct occlusion: march the volume sample toward the sun
-                // in view space and sample visibility at the projected point
-                // (3 taps, transmittance-weighted, early-out).
                 vec3 sp = ray_base * sample_z;
                 float trans = 1.0;
                 float vis_acc = 1.0;
@@ -126,7 +203,7 @@ void main() {
             }
             shaft += svis * exp(-sample_z * 0.012);
         }
-        // Phase 10: 6-tap unshadowed spherical point-light volumetric scattering (torches, fires, lanterns, Brightblooms)
+
         if (do_gi_vol && ((i & 1) == 0) && sample_z > 1.8 && sample_z < 65.0) {
             vec3 sp = ray_base * sample_z;
             vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
@@ -145,17 +222,82 @@ void main() {
     }
     shaft /= float(STEPS);
 
+    // --- Dedicated 16-Step Near-Field Quadratic Raymarch for 2D Reactive Ground Mist ---
+    // Concentrates ~60% of samples within 1..12 m so Link's wake reads crisply in 3D with zero banding.
+    vec3 rfog_acc = vec3(0.0);
+    float eff_rfog_den = eff_den * (1.0 + 0.25 * (1.0 - clamp(vis, 0.0, 1.0)));
+    if (pc.rfog_tint.a > 0.5 && eff_rfog_den > 0.005 && !is_sky && z > 0.7) {
+        float max_rf_z = min(z, 26.0);
+        float rfog_trans = 1.0;
+        vec3 cave_mist_rgb = mix(vec3(0.42, 0.50, 0.62), vec3(0.44, 0.42, 0.68), clamp((env_scale - 1.0) * 2.5, 0.0, 1.0));
+        vec3 mist_base_rgb = mix(pc.rfog_tint.rgb, cave_mist_rgb, cave_blend * 0.75);
+        vec2 wind = pc.rfog_extra.xy;
+        float shade_fade = 0.55 + 0.45 * (1.0 - clamp(vis, 0.0, 1.0));
+
+        const int RF_STEPS = 16;
+        for (int i = 0; i < RF_STEPS; i++) {
+            if (rfog_trans <= 0.12) break;
+            float t0 = (float(i) + jitter * 0.65) / float(RF_STEPS);
+            float t1 = (float(i) + 1.0 + jitter * 0.65) / float(RF_STEPS);
+            t0 = min(t0, 1.0);
+            t1 = min(t1, 1.0);
+            float z0 = 0.7 + (max_rf_z - 0.7) * (t0 * t0);
+            float z1 = 0.7 + (max_rf_z - 0.7) * (t1 * t1);
+            float dz = z1 - z0;
+            if (dz <= 0.001) continue;
+            float sample_z = 0.5 * (z0 + z1);
+
+            vec3 sp = ray_base * sample_z;
+            vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
+
+            vec2 fuv = (wS.xz - pc.rfog_box.xy) * pc.rfog_box.z + 0.5;
+            if (any(lessThanEqual(fuv, vec2(0.0))) || any(greaterThanEqual(fuv, vec2(1.0)))) continue;
+
+            float edge_x = smoothstep(0.0, 0.125, min(fuv.x, 1.0 - fuv.x));
+            float edge_z = smoothstep(0.0, 0.125, min(fuv.y, 1.0 - fuv.y));
+            float box_fade = edge_x * edge_z;
+
+            float h_rel = wS.y - pc.rfog_box.w;
+            float h_norm = max(h_rel, 0.0) / max(eff_h, 0.5);
+            float h_band = exp(-h_norm * h_norm * 2.6) * smoothstep(-1.1, 0.15, h_rel);
+            float surf_hug = exp(-max(wS.y - wEnd.y, 0.0) * 0.55);
+            float band_w = h_band * surf_hug * box_fade;
+            if (band_w <= 0.01) continue;
+
+            vec4 rf = textureLod(rfog_state, fuv, 0.0);
+            float fden = clamp(rf.z, 0.0, 1.25);
+            float wisp = mist_wisp(wS, rf.xy * 0.18 + wind, pc.opt.z);
+            float wake_ridge = 1.0 + clamp(rf.w, 0.0, 1.0) * 0.45 * min(fden, 1.0);
+            float local_sigma = eff_rfog_den * fden * band_w * wisp * wake_ridge * shade_fade * 0.062;
+            if (local_sigma <= 0.0005) continue;
+
+            float near_fade = smoothstep(0.7, 1.8, sample_z);
+            float dist_fade = smoothstep(26.0, 18.0, sample_z);
+            float alpha = (1.0 - exp(-local_sigma * dz)) * near_fade * dist_fade;
+
+            // Sunlit forward scatter + subtle ambient mist + optional GI emissive glow
+            vec3 sun_lit = vec3(env_rgb) * (vis * (0.26 + 0.48 * min(phase, 1.1)));
+            vec3 amb_lit = mist_base_rgb * (0.10 + 0.045 * cave_blend);
+            vec3 scatter_col = (amb_lit + sun_lit * mist_base_rgb) * (0.85 + 0.45 * min(fden, 1.2));
+            rfog_acc += ovh_sanitize_rgb(scatter_col * (rfog_trans * alpha));
+            rfog_trans *= (1.0 - alpha);
+        }
+    }
+
     float sky_fade = is_sky ? 0.12 : 1.0;
     float dist_tau = 1.0 - exp(-max(z - 4.0, 0.0) * 0.015);
-    f16vec3 env_rgb = (gi_ubo.env_tint.a > 0.01) ? f16vec3(gi_ubo.env_tint.rgb) : f16vec3(1.0hf, 0.90hf, 0.72hf);
-    float env_scale = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.a : 1.0;
     f16vec3 sun_scatter = env_rgb * float16_t(shaft * phase * 0.045 * fg_guard * dist_tau * sky_fade);
     float cave_depth = 1.0 - exp(-max(z - 5.0, 0.0) * 0.018);
     f16vec3 cave_tint = mix(f16vec3(0.018hf, 0.024hf, 0.032hf), f16vec3(0.016hf, 0.014hf, 0.034hf),
                             float16_t(clamp((env_scale - 1.0) * 2.5, 0.0, 1.0)));
     f16vec3 cave_haze = cave_tint * float16_t(cave_mask * cave_depth * fg_guard);
     local_vol = min(local_vol * float16_t(fg_guard), f16vec3(0.22hf));
+    rfog_acc = min(ovh_sanitize_rgb(rfog_acc), vec3(0.15));
 
-    f16vec3 vol = max((sun_scatter + cave_haze + local_vol) * float16_t(pc.proj.w * env_scale), f16vec3(0.0hf));
-    imageStore(vol_out, px, vec4(vec3(vol), 1.0));
+    float rfog_slider = smoothstep(0.0, 0.25, pc.proj.w) * (0.60 + 0.65 * pc.proj.w);
+    vec3 vol_f = ovh_sanitize_rgb(vec3(sun_scatter + cave_haze + local_vol) * (pc.proj.w * env_scale) + rfog_acc * rfog_slider);
+    vol_f = min(vol_f, vec3(2.0));
+    float z_out = (isnan(z) || isinf(z)) ? 140.0 : clamp(z, 0.05, 140.0);
+    // Store view-space depth z (m) in .a for depth-aware bilateral upsampling in overhaul_composite.comp.
+    imageStore(vol_out, px, vec4(vol_f, z_out));
 }

@@ -1,0 +1,60 @@
+#version 450
+// Clean-room MIT 2D Reactive Volumetric Mist - Step 4: Pressure Projection + Vorticity Confinement
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D mid_state;
+layout(binding = 1) uniform sampler2D press_in;
+layout(binding = 2, rgba16f) uniform writeonly image2D out_state;
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: dt (s), y: vorticity (0.35), z: inv_res, w: max_vel (16.0)
+} pc;
+
+float curl_at(ivec2 px, ivec2 mx) {
+    vec2 vL = texelFetch(mid_state, clamp(px + ivec2(-1,  0), ivec2(0), mx), 0).xy;
+    vec2 vR = texelFetch(mid_state, clamp(px + ivec2( 1,  0), ivec2(0), mx), 0).xy;
+    vec2 vD = texelFetch(mid_state, clamp(px + ivec2( 0, -1), ivec2(0), mx), 0).xy;
+    vec2 vU = texelFetch(mid_state, clamp(px + ivec2( 0,  1), ivec2(0), mx), 0).xy;
+    return (vR.y - vL.y) - (vU.x - vD.x);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(out_state);
+    if (px.x >= dim.x || px.y >= dim.y) return;
+
+    ivec2 mx = dim - ivec2(1);
+    vec4 st = texelFetch(mid_state, px, 0);
+    float pL = texelFetch(press_in, clamp(px + ivec2(-1,  0), ivec2(0), mx), 0).x;
+    float pR = texelFetch(press_in, clamp(px + ivec2( 1,  0), ivec2(0), mx), 0).x;
+    float pD = texelFetch(press_in, clamp(px + ivec2( 0, -1), ivec2(0), mx), 0).x;
+    float pU = texelFetch(press_in, clamp(px + ivec2( 0,  1), ivec2(0), mx), 0).x;
+
+    vec2 vel = st.xy - 0.5 * vec2(pR - pL, pU - pD);
+
+    // Subtle vorticity confinement for swirling OoT-style eddies around parted wakes.
+    float cC = curl_at(px, mx);
+    float cL = abs(curl_at(clamp(px + ivec2(-1,  0), ivec2(0), mx), mx));
+    float cR = abs(curl_at(clamp(px + ivec2( 1,  0), ivec2(0), mx), mx));
+    float cD = abs(curl_at(clamp(px + ivec2( 0, -1), ivec2(0), mx), mx));
+    float cU = abs(curl_at(clamp(px + ivec2( 0,  1), ivec2(0), mx), mx));
+    vec2 grad = 0.5 * vec2(cR - cL, cU - cD);
+    float glen = length(grad);
+    if (glen > 1e-4) {
+        vec2 n = grad / glen;
+        float dt = clamp(pc.p0.x, 0.001, 0.05);
+        vel += vec2(n.y, -n.x) * (cC * pc.p0.y * dt);
+    }
+
+    vec4 out_s = vec4(vel, st.z, st.w);
+    if (any(isnan(out_s)) || any(isinf(out_s))) {
+        out_s = vec4(0.0, 0.0, 1.0, 0.0);
+    }
+    float max_v = max(pc.p0.w, 1.0);
+    float spd = length(out_s.xy);
+    if (spd > max_v) out_s.xy *= (max_v / spd);
+    out_s.z = clamp(out_s.z, 0.0, 1.0);
+    out_s.w = clamp(out_s.w, 0.0, 1.0);
+
+    imageStore(out_state, px, out_s);
+}

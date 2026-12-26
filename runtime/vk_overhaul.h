@@ -40,6 +40,7 @@ typedef struct {
     int wet_on;
     int skin_on;
     int fog_on;
+    int rfog_on;
     int dof_on;
     int auto_preset;      // 1 = ladder steps the preset from overhaul GPU time (see vk_overhaul.c)
     int auto_budget_100;  // overhaul GPU budget in hundredths of a ms (150 = 1.50 ms)

@@ -1,0 +1,138 @@
+#version 450
+// Clean-room MIT 2D Reactive Volumetric Mist - Step 1: Scroll + Advect + Refill + Player Splat + Smoothed Enclosure
+// State texture (RGBA16F, 256x256): rg = velocity XZ (m/s), b = density (0..1.25 with wake ridge pile-up), a = wake curl (0..1)
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D prev_state;
+layout(binding = 1, rgba16f) uniform writeonly image2D mid_state;
+layout(binding = 2) uniform sampler2D encl_up;              // 16x16 R16F game enclosure cube (+Y face)
+layout(binding = 3, r16f) uniform image2D encl_smooth;      // 1x1 R16F temporally smoothed enclosure cover
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: scroll_x (texels), y: scroll_z (texels), z: dt (s), w: reset_sim (>0.5)
+    vec4 p1; // x: link_uv.x, y: link_uv.y, z: link_vel_x (m/s), w: link_vel_z (m/s)
+    vec4 p2; // x: link_vel_y (m/s), y: refill_rate, z: wind_x (m/s), w: wind_z (m/s)
+    vec4 p3; // x: box_size (48.0 m), y: inv_res (1/256), z: splat_radius (2.35 m), w: has_encl (0/1)
+} pc;
+
+vec4 sanitize_state(vec4 s) {
+    if (any(isnan(s)) || any(isinf(s))) return vec4(0.0, 0.0, 1.0, 0.0);
+    float spd = length(s.xy);
+    if (spd > 16.0) s.xy *= (16.0 / spd);
+    s.z = clamp(s.z, 0.0, 1.25);
+    s.w = clamp(s.w, 0.0, 1.0);
+    return s;
+}
+
+float sample_raw_encl_cover() {
+    if (pc.p3.w < 0.5) return 0.0;
+    float sum = 0.0;
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 3; x++) {
+            vec2 euv = vec2(0.25 + float(x) * 0.25, 0.25 + float(y) * 0.25);
+            float v = textureLod(encl_up, euv, 0.0).x;
+            if (isnan(v) || isinf(v)) v = 1.0;
+            sum += clamp(v, 0.0, 1.0);
+        }
+    }
+    return clamp(1.0 - (sum / 9.0), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(mid_state);
+    if (px.x >= dim.x || px.y >= dim.y) return;
+
+    float dt = clamp(pc.p0.z, 0.001, 0.05);
+
+    // Thread (0,0) smoothly tracks cave enclosure cover (1.8 s time constant) so cave transitions never pop.
+    if (px.x == 0 && px.y == 0) {
+        float raw_cover = sample_raw_encl_cover();
+        float cur_cover = raw_cover;
+        if (pc.p0.w <= 0.5) {
+            float prev_cover = clamp(imageLoad(encl_smooth, ivec2(0)).x, 0.0, 1.0);
+            if (isnan(prev_cover) || isinf(prev_cover)) prev_cover = raw_cover;
+            float alpha = 1.0 - exp(-dt / 1.8);
+            cur_cover = mix(prev_cover, raw_cover, alpha);
+        }
+        imageStore(encl_smooth, ivec2(0), vec4(cur_cover, 0.0, 0.0, 0.0));
+    }
+
+    if (pc.p0.w > 0.5) {
+        imageStore(mid_state, px, vec4(0.0, 0.0, 1.0, 0.0));
+        return;
+    }
+
+    float box_size = max(pc.p3.x, 1.0);
+    float inv_res = pc.p3.y;
+    vec2 cur_uv = (vec2(px) + 0.5) * inv_res;
+    vec2 prev_uv = (vec2(px) + 0.5 + pc.p0.xy) * inv_res;
+
+    vec4 st;
+    if (any(lessThan(prev_uv, vec2(0.0))) || any(greaterThanEqual(prev_uv, vec2(1.0)))) {
+        st = vec4(0.0, 0.0, 1.0, 0.0);
+    } else {
+        vec4 cur_sample = sanitize_state(textureLod(prev_state, prev_uv, 0.0));
+        vec2 wind = pc.p2.zw;
+        vec2 back_uv = prev_uv - (cur_sample.xy + wind) * (dt / box_size);
+        if (any(lessThan(back_uv, vec2(0.0))) || any(greaterThanEqual(back_uv, vec2(1.0)))) {
+            st = vec4(0.0, 0.0, 1.0, 0.0);
+        } else {
+            st = sanitize_state(textureLod(prev_state, back_uv, 0.0));
+        }
+    }
+
+    // Viscous velocity damping, slow equilibrium refill toward 1.0, wake curl decay.
+    st.xy *= exp(-dt * 1.15);
+    float refill = max(pc.p2.y, 0.0);
+    st.z += (1.0 - st.z) * clamp(refill * dt, 0.0, 0.15);
+    st.w *= exp(-dt * 0.45);
+
+    // Link body pocket + wide wake + ridge pile-up + jump/land radial burst splat.
+    vec2 d_xz = (cur_uv - pc.p1.xy) * box_size;
+    float dist = length(d_xz);
+    vec2 rdir = (dist > 1e-4) ? (d_xz / dist) : vec2(1.0, 0.0);
+
+    // Clear standing pocket around Link (r_body = 1.35 m -> down to 0.10) so feet/ankles visibly part the mist.
+    float body_w = exp(-(dist * dist) / (1.35 * 1.35 * 0.42));
+    if (body_w > 0.005) {
+        st.z = mix(st.z, 0.10, body_w * clamp(dt * 6.5, 0.0, 0.72));
+    }
+
+    // Moving wake splat within splat_radius (default 2.35 m) + displaced outer ridge pile-up (1.6..3.2 m).
+    vec2 lvel = pc.p1.zw;
+    float lspd = length(lvel);
+    float sr = max(pc.p3.z, 0.8);
+    if (dist < sr * 1.8 && lspd > 0.12) {
+        float w = exp(-(dist * dist) / (sr * sr * 0.38));
+        vec2 fdir = lvel / lspd;
+        vec2 perp = vec2(-fdir.y, fdir.x);
+        float side = sign(dot(rdir, perp));
+        if (abs(side) < 0.5) side = 1.0;
+
+        float eff_spd = min(lspd, 12.0);
+        vec2 push_vel = rdir * (eff_spd * 0.80) + fdir * (eff_spd * 0.35) + perp * (side * eff_spd * 0.65);
+        st.xy += push_vel * w * clamp(dt * 16.0, 0.0, 0.92);
+        st.z = mix(st.z, 0.0, clamp(0.95 * w * clamp(eff_spd * 0.35, 0.25, 1.0), 0.0, 0.96));
+        st.w = max(st.w, clamp(w * (0.45 + eff_spd * 0.10), 0.0, 1.0));
+
+        // Displaced mist billows slightly higher on either side of Link's wake (outer ring 1.6..3.2 m).
+        float ring = exp(-pow((dist - 2.4) / 0.75, 2.0));
+        if (ring > 0.02) {
+            st.z = min(1.25, st.z + ring * clamp(eff_spd * 0.06, 0.0, 0.25) * dt * 5.0);
+            st.w = max(st.w, ring * 0.35);
+        }
+    }
+
+    // Jump / land vertical burst creates an outward radial shockwave in XZ.
+    float vy = abs(pc.p2.x);
+    if (vy > 1.5 && dist < sr * 2.1) {
+        float vw = exp(-(dist * dist) / (sr * sr * 0.65));
+        float burst = min(vy, 10.0);
+        st.xy += rdir * (burst * 0.95 * vw * clamp(dt * 12.0, 0.0, 0.85));
+        st.z = mix(st.z, 0.0, clamp(vw * burst * 0.10, 0.0, 0.90));
+        st.w = max(st.w, clamp(vw * burst * 0.14, 0.0, 1.0));
+    }
+
+    imageStore(mid_state, px, sanitize_state(st));
+}

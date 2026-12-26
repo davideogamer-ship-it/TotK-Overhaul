@@ -380,12 +380,57 @@ void main() {
         return;
     }
 
-    // --- 1-Tap Hardware-Bilinear Quarter-Res Volumetric Fog Composite (FF13 Overhaul) ---
-    vec3 vol_fog = (pc.opt.x > 0.001 || dbg == 5) ? textureLod(vol_in, uv, 0.0).rgb : vec3(0.0);
+    // --- 4-Tap Depth-Aware Bilateral Quarter-Res Volumetric Fog Upsample ---
+    vec3 vol_fog = vec3(0.0);
+    if (dbg == 18) {
+        vol_fog = textureLod(vol_in, uv, 0.0).rgb;
+    } else if (pc.opt.x > 0.001 || dbg == 5) {
+        vec2 vdim = vec2(textureSize(vol_in, 0));
+        vec2 f = uv * vdim - 0.5;
+        ivec2 b0 = ivec2(floor(f));
+        vec2 fr = fract(f);
+        ivec2 vmax = ivec2(vdim) - ivec2(1);
+        float z_ref = is_sky ? 140.0 : min(z, 140.0);
+        float sigma_z = max(z_ref * 0.07, 0.30);
+
+        vec3 sum_rgb = vec3(0.0);
+        float sum_w = 0.0;
+        vec4 closest_s = vec4(0.0);
+        float closest_dz = 1e9;
+        for (int dy = 0; dy <= 1; dy++) {
+            float wy = (dy == 0) ? (1.0 - fr.y) : fr.y;
+            for (int dx = 0; dx <= 1; dx++) {
+                float wx = (dx == 0) ? (1.0 - fr.x) : fr.x;
+                vec4 s = texelFetch(vol_in, clamp(b0 + ivec2(dx, dy), ivec2(0), vmax), 0);
+                vec3 srgb = ovh_sanitize_rgb(s.rgb);
+                float sa = (isnan(s.a) || isinf(s.a)) ? z_ref : clamp(s.a, 0.05, 140.0);
+                float dz = abs(sa - z_ref);
+                if (dz < closest_dz) {
+                    closest_dz = dz;
+                    closest_s = vec4(srgb, sa);
+                }
+                float wz = exp(-dz / sigma_z);
+                float w = wx * wy * wz;
+                sum_rgb += srgb * w;
+                sum_w += w;
+            }
+        }
+        if (sum_w > 1e-4) {
+            vol_fog = sum_rgb / sum_w;
+        } else {
+            // Thin foreground foliage fallback: scale background fog by foreground/background depth ratio.
+            vol_fog = closest_s.rgb * clamp(z_ref / max(closest_s.a, 0.1), 0.0, 1.0);
+        }
+    }
+    vol_fog = min(ovh_sanitize_rgb(vol_fog), vec3(2.0));
 
     if (dbg == 5) {
         vec3 d = max(vol_fog * 4.0, vec3(0.0));
         imageStore(scene, px, vec4((d / (vec3(1.0) + d)) * 0.40, 1.0));
+        return;
+    }
+    if (dbg == 18) {
+        imageStore(scene, px, vec4(clamp(vol_fog, vec3(0.0), vec3(1.0)), 1.0));
         return;
     }
 

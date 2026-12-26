@@ -243,6 +243,17 @@ static int player_pos(float xyz[3]) {
     return 0;
 }
 
+int frame_step_player_pos(float out_xyz[3]) {
+    float p[3];
+    if (!player_pos(p)) return 0;
+    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return 0;
+    if (fabsf(p[0]) + fabsf(p[2]) < 1.0f) return 0;   // title/load screen sits at (0, -0.2, 0)
+    out_xyz[0] = p[0];
+    out_xyz[1] = p[1];
+    out_xyz[2] = p[2];
+    return 1;
+}
+
 #ifdef RT_PATCH_PAGE
 #define HOST_CUBEMAP_DIV (RT_PATCH_PAGE + 0xf40)
 static int cubemap_mode = -1;

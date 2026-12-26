@@ -21,6 +21,10 @@
 #include "overhaul_gi_cache_spv.h"
 #include "overhaul_hiz_spv.h"
 #include "overhaul_local_exposure_spv.h"
+#include "overhaul_rfog_advect_spv.h"
+#include "overhaul_rfog_div_spv.h"
+#include "overhaul_rfog_jacobi_spv.h"
+#include "overhaul_rfog_project_spv.h"
 #include "overhaul_sssr_resolve_spv.h"
 #include "overhaul_sssr_spv.h"
 #include "overhaul_vfx_apply_spv.h"
@@ -44,6 +48,8 @@
 #define OVH_COLOR_MIPS    4u
 #define OVH_ENV_RES       64u
 #define OVH_ENV_MIPS      6u
+#define OVH_RFOG_RES      256u
+#define OVH_RFOG_BOX      48.0f
 
 typedef struct {
     float cam_right[4];
@@ -121,29 +127,30 @@ typedef struct {
     int pcss_strength, contact_strength, contact_soft, pcss_maxr, pcss_search;
     int pcss_on, contact_on;
     int shadow_gate, vis_contact, vis_mode, vfx_occl;
+    int rfog_on;
 } OvhPreset;
 static const OvhPreset kPresets[5] = {
     // Performance (~1.6 ms @ 1440p + stock shadows): Half-Res 3x5 AO/SSIL/GI,
-    // SSSR/Wet/Skin/DoF OFF, PCSS stock single-compare (on=0), base contact
+    // SSSR/Wet/Skin/DoF/RFog OFF, PCSS stock single-compare (on=0), base contact
     // OFF, gate off (no vis build at all). Fastest clean floor.
     {60, 90, 70, 65, 65, 75, 30, 35, 35, 45, 100, -35, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0,
-     0, 0, 1, 0, 0, 0, 0, 0, 60, 0, 100},
+     0, 0, 1, 0, 0, 0, 0, 0, 60, 0, 100, 0},
     // Balanced (~1.9 ms @ 1440p): Half-Res 3x5 AO + Full Suite, DoF OFF,
     // PCSS 40 stock radii, contact 50 soft, gate 75 (vis built).
     {70, 100, 80, 75, 65, 80, 30, 35, 40, 45, 100, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-     40, 50, 1, 0, 0, 1, 1, 75, 50, 1, 100},
+     40, 50, 1, 0, 0, 1, 1, 75, 50, 1, 100, 1},
     // Ultra (~2.9 ms @ 1440p, Default): Full-Res 2x4 AO + Full Suite,
     // PCSS 60 search 6/maxR 7, contact 60 soft, gate 100 + vis contact 60.
     {75, 110, 85, 85, 80, 85, 35, 40, 45, 45, 100, -50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-     60, 60, 1, 7, 6, 1, 1, 100, 60, 1, 100},
+     60, 60, 1, 7, 6, 1, 1, 100, 60, 1, 100, 1},
     // Max (~3.7 ms @ 1440p): Full-Res 3x5 AO + 20-Step SSSR, DoF OFF,
     // PCSS 100 search 8/maxR 9, contact 80 soft, gate 100 + vis contact 80.
     {82, 125, 95, 95, 95, 95, 45, 50, 55, 45, 100, -70, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-     100, 80, 1, 9, 8, 1, 1, 100, 80, 1, 100},
+     100, 80, 1, 9, 8, 1, 1, 100, 80, 1, 100, 1},
     // Cinematic (~3.9 ms @ 1440p): Max tier + rich atmosphere + Bokeh DoF ON,
     // PCSS 120 search 10/maxR 11, contact 80 soft, gate 100 + vis contact 80.
     {82, 125, 95, 95, 90, 95, 50, 50, 60, 45, 100, -75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-     120, 80, 1, 11, 10, 1, 1, 100, 80, 1, 100},
+     120, 80, 1, 11, 10, 1, 1, 100, 80, 1, 100, 1},
 };
 static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     const OvhPreset *pr = &kPresets[clampi(preset, 0, 4)];
@@ -158,6 +165,7 @@ static void preset_into_cfg(VkOverhaulCfg *c, int preset) {
     c->ao_on = pr->ao_on; c->ssil_on = pr->ssil_on; c->gi_on = pr->gi_on;
     c->ssr_on = pr->ssr_on; c->water_on = pr->water_on; c->vfx_on = pr->vfx_on;
     c->wet_on = pr->wet_on; c->skin_on = pr->skin_on; c->fog_on = pr->fog_on;
+    c->rfog_on = pr->rfog_on;
     c->dof_on = pr->dof_on;
     c->pcss_strength = pr->pcss_strength; c->contact_strength = pr->contact_strength;
     c->contact_soft = pr->contact_soft; c->pcss_maxr = pr->pcss_maxr; c->pcss_search = pr->pcss_search;
@@ -194,14 +202,32 @@ static struct {
 
     int tried, ok, gbuf_logged;
     PFN_vkCmdPushDescriptorSetKHR push;
-    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis, dsl_cpyr, dsl_env_upd, dsl_env_pre, dsl_bloom;
-    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis, lay_cpyr, lay_env_upd, lay_env_pre, lay_bloom;
-    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis, pipe_cpyr, pipe_env_upd, pipe_env_pre, pipe_bloom;
+    VkDescriptorSetLayout dsl_ao, dsl_vol, dsl_comp, dsl_gi, dsl_ssr, dsl_ssr_res, dsl_hiz, dsl_water_ssr, dsl_water_res, dsl_water_apply, dsl_dof, dsl_vfx_gi, dsl_vfx_apply, dsl_lexp, dsl_vis, dsl_cpyr, dsl_env_upd, dsl_env_pre, dsl_bloom, dsl_rfog_adv, dsl_rfog_div, dsl_rfog_jac, dsl_rfog_proj;
+    VkPipelineLayout lay_ao, lay_vol, lay_comp, lay_gi, lay_ssr, lay_ssr_res, lay_hiz, lay_water_ssr, lay_water_res, lay_water_apply, lay_dof, lay_vfx_gi, lay_vfx_apply, lay_lexp, lay_vis, lay_cpyr, lay_env_upd, lay_env_pre, lay_bloom, lay_rfog_adv, lay_rfog_div, lay_rfog_jac, lay_rfog_proj;
+    VkPipeline pipe_ao, pipe_vol, pipe_comp, pipe_gi, pipe_ssr, pipe_ssr_res, pipe_hiz, pipe_water_ssr, pipe_water_res, pipe_water_apply, pipe_dof, pipe_vfx_gi, pipe_vfx_apply, pipe_lexp, pipe_vis, pipe_cpyr, pipe_env_upd, pipe_env_pre, pipe_bloom, pipe_rfog_adv, pipe_rfog_div, pipe_rfog_jac, pipe_rfog_proj;
     VkSampler samp_nearest, samp_linear, samp_trilinear;
 
     OvhTarget ao_t;             // Half-res (Balanced) or Full-res (Ultra/Max) RGBA16F
     OvhTarget ao_hist_t[2];     // Full-res (W x H) RGBA16F ping-pong temporal XeGTAO+SSIL history
     OvhTarget vol_t;            // Quarter-res (W/4 x H/4) RGBA16F
+    OvhTarget rfog_state_t[2];  // 256x256 RGBA16F 2D reactive fog fluid state ping-pong
+    OvhTarget rfog_mid_t;       // 256x256 RGBA16F advected intermediate state
+    OvhTarget rfog_div_t;       // 256x256 R16F velocity divergence
+    OvhTarget rfog_press_t[2];  // 256x256 R16F pressure ping-pong
+    OvhTarget rfog_encl_t;      // 1x1 R16F temporally smoothed enclosure cover
+    int rfog_hist_idx;
+    int rfog_init;
+    int rfog_prev_gx, rfog_prev_gz;
+    int rfog_has_prev_pos;
+    int rfog_miss_frames;
+    float rfog_prev_pos[3];
+    float rfog_smooth_ground_y;
+    uint64_t rfog_last_ns;
+    float rfog_sim_time;
+    int rfog_env_init;
+    float rfog_env_den, rfog_env_h, rfog_env_cave, rfog_env_eldin, rfog_env_refill;
+    float rfog_env_wind[2];
+    float rfog_env_tint[3];
     OvhTarget ssr_raw_t;        // Half-res (W/2 x H/2) RGBA16F hit buffer (hit_uv, hit_dist, ray_pdf)
     OvhTarget ssr_hist_t[2];    // Half-res (W/2 x H/2) RGBA16F ping-pong temporal SSSR history
     OvhHiZ    hiz;              // 5-mip linear view-Z Min/Max pyramid (RG32F) for deterministic Water SSR
@@ -296,6 +322,7 @@ static struct {
         .wet_on = 1,
         .skin_on = 1,
         .fog_on = 1,
+        .rfog_on = 1,
         .dof_on = 0,
         .auto_preset = 0,
         .auto_budget_100 = 150,
@@ -342,6 +369,7 @@ static void load_cfg_once(void) {
     if ((s = cfg_get("TOTK_OVERHAUL_WET")) != NULL) O.cfg.wet_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_SKIN")) != NULL) O.cfg.skin_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_FOG")) != NULL) O.cfg.fog_strength = clampi(atoi(s), 0, 100);
+    if ((s = cfg_get("TOTK_OVERHAUL_RFOG")) != NULL) O.cfg.rfog_on = atoi(s) != 0 ? 1 : 0;
     if ((s = cfg_get("TOTK_OVERHAUL_DOF")) != NULL) O.cfg.dof_strength = clampi(atoi(s), 0, 100);
     if ((s = cfg_get("TOTK_OVERHAUL_BLOOM")) != NULL) O.cfg.bloom_strength = clampi(atoi(s), 0, 200);
     if ((s = cfg_get("TOTK_OVERHAUL_LOD_BIAS")) != NULL) O.cfg.lod_bias_100 = clampi(atoi(s), -100, 0);
@@ -410,6 +438,7 @@ static void save_cfg_ini(const VkOverhaulCfg *c) {
     snprintf(buf, sizeof buf, "%d", c->wet_strength); cfg_set("TOTK_OVERHAUL_WET", buf);
     snprintf(buf, sizeof buf, "%d", c->skin_strength); cfg_set("TOTK_OVERHAUL_SKIN", buf);
     snprintf(buf, sizeof buf, "%d", c->fog_strength); cfg_set("TOTK_OVERHAUL_FOG", buf);
+    snprintf(buf, sizeof buf, "%d", c->rfog_on); cfg_set("TOTK_OVERHAUL_RFOG", buf);
     snprintf(buf, sizeof buf, "%d", c->dof_strength); cfg_set("TOTK_OVERHAUL_DOF", buf);
     snprintf(buf, sizeof buf, "%d", c->bloom_strength); cfg_set("TOTK_OVERHAUL_BLOOM", buf);
     snprintf(buf, sizeof buf, "%d", c->lod_bias_100); cfg_set("TOTK_OVERHAUL_LOD_BIAS", buf);
@@ -473,7 +502,7 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.dof_strength = clampi(c.dof_strength, 0, 100);
     c.bloom_strength = clampi(c.bloom_strength, 0, 200);
     c.lod_bias_100 = clampi(c.lod_bias_100, -100, 0);
-    c.debug_view = clampi(c.debug_view, 0, 17);
+    c.debug_view = clampi(c.debug_view, 0, 18);
     c.ao_on = c.ao_on ? 1 : 0;
     c.ssil_on = c.ssil_on ? 1 : 0;
     c.gi_on = c.gi_on ? 1 : 0;
@@ -483,6 +512,7 @@ void vk_overhaul_set_cfg(const VkOverhaulCfg *in, int save_ini) {
     c.wet_on = c.wet_on ? 1 : 0;
     c.skin_on = c.skin_on ? 1 : 0;
     c.fog_on = c.fog_on ? 1 : 0;
+    c.rfog_on = c.rfog_on ? 1 : 0;
     c.dof_on = c.dof_on ? 1 : 0;
     c.auto_preset = c.auto_preset ? 1 : 0;
     c.auto_budget_100 = clampi(c.auto_budget_100, 30, 1000);
@@ -811,7 +841,7 @@ static int create_compute_pipe(VkDevice dev, const uint32_t *spv, size_t spv_byt
         .pBindings = binds,
     };
     if (vkCreateDescriptorSetLayout(dev, &dci, NULL, out_dsl) != VK_SUCCESS) return 0;
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
     VkPipelineLayoutCreateInfo li = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = out_dsl,
@@ -1348,7 +1378,7 @@ static int init_overhaul(VkCtx *c) {
                      VkDescriptorSetLayout *dsl; VkPipelineLayout *lay; VkPipeline *pipe; } OvhPipeDef;
     static const OvhPipeDef kPipes[] = {
         {"SSIBUSSSS",    overhaul_xegtao_spv,       sizeof overhaul_xegtao_spv,       &O.dsl_ao,         &O.lay_ao,         &O.pipe_ao},
-        {"SSIBU",        overhaul_volumetric_spv,   sizeof overhaul_volumetric_spv,   &O.dsl_vol,        &O.lay_vol,        &O.pipe_vol},
+        {"SSIBUSS",      overhaul_volumetric_spv,   sizeof overhaul_volumetric_spv,   &O.dsl_vol,        &O.lay_vol,        &O.pipe_vol},
         {"SISSSSSSBUSSIS", overhaul_composite_spv,  sizeof overhaul_composite_spv,    &O.dsl_comp,       &O.lay_comp,       &O.pipe_comp},
         {"SSBUSS",       overhaul_gi_cache_spv,     sizeof overhaul_gi_cache_spv,     &O.dsl_gi,         &O.lay_gi,         &O.pipe_gi},
         {"SSSSIBUSS",    overhaul_sssr_spv,         sizeof overhaul_sssr_spv,         &O.dsl_ssr,        &O.lay_ssr,        &O.pipe_ssr},
@@ -1366,6 +1396,10 @@ static int init_overhaul(VkCtx *c) {
         {"SSSIU",       overhaul_env_update_spv,   sizeof overhaul_env_update_spv,   &O.dsl_env_upd, &O.lay_env_upd,  &O.pipe_env_upd},
         {"SI",          overhaul_env_prefilter_spv, sizeof overhaul_env_prefilter_spv, &O.dsl_env_pre, &O.lay_env_pre, &O.pipe_env_pre},
         {"I",           overhaul_bloom_scale_spv,   sizeof overhaul_bloom_scale_spv,   &O.dsl_bloom,   &O.lay_bloom,   &O.pipe_bloom},
+        {"SISI",        overhaul_rfog_advect_spv,   sizeof overhaul_rfog_advect_spv,   &O.dsl_rfog_adv, &O.lay_rfog_adv, &O.pipe_rfog_adv},
+        {"SII",         overhaul_rfog_div_spv,      sizeof overhaul_rfog_div_spv,      &O.dsl_rfog_div, &O.lay_rfog_div, &O.pipe_rfog_div},
+        {"SSI",         overhaul_rfog_jacobi_spv,   sizeof overhaul_rfog_jacobi_spv,   &O.dsl_rfog_jac, &O.lay_rfog_jac, &O.pipe_rfog_jac},
+        {"SSI",         overhaul_rfog_project_spv,  sizeof overhaul_rfog_project_spv,  &O.dsl_rfog_proj, &O.lay_rfog_proj, &O.pipe_rfog_proj},
     };
     int pipes_ok = 1;
     for (size_t pi = 0; pi < sizeof kPipes / sizeof kPipes[0] && pipes_ok; pi++) {
@@ -1435,6 +1469,152 @@ static void init_layout_if_needed(VkCommandBuffer cb, OvhTarget *t) {
     t->initialized = 1;
 }
 
+static float rfog_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Smooth signed-distance box weight in engine XZ (X = map_X East+, Z = -map_Y South+).
+static float rfog_rect_w(float x, float z, float x0, float x1, float z0, float z1, float feather) {
+    float dx = fmaxf(fmaxf(x0 - x, x - x1), 0.0f);
+    float dz = fmaxf(fmaxf(z0 - z, z - z1), 0.0f);
+    float dist = sqrtf(dx * dx + dz * dz);
+    return 1.0f - rfog_smoothstep(0.0f, feather, dist);
+}
+
+// 4-Layer Dynamic Biome / Altitude / Time-of-Day Reactive Mist Controller (0.00 ms GPU).
+// Determines where ground mist belongs using verified TotK engine coordinates:
+//   - Eldin / Goron City / Death Mountain (surface, caves, AND Eldin Depths lava): disabled (0.0)
+//   - Gerudo Desert: disabled by day, trace chill at deep night
+//   - Korok Forest / Lost Woods: thick OoT-style reactive forest mist
+//   - Faron Rainforest & Swamps / Lanayru Wetlands: boosted humid/aquatic mist
+//   - Hebra / Tabantha Snow: low drifting spindrift
+//   - The Depths (outside Eldin lava): moody indigo-violet low mist
+//   - Sky Islands (Y > 550): low open-sky base, while cave_override lets enclosure cube activate cave mist
+static void compute_rfog_env(float wx, float wy, float wz, float sun_vy, int has_pos) {
+    float den = 0.25f, h = 2.6f, cave = 1.05f, eldin_allow = 1.0f, refill = 0.24f;
+    float wind_x = 0.35f, wind_z = 0.15f;
+    float tr = 0.88f, tg = 0.90f, tb = 0.94f;
+
+    float night_f = 1.0f - rfog_smoothstep(-0.08f, 0.25f, sun_vy);      // 1 at night, 0 midday
+    float golden_f = 1.0f - rfog_smoothstep(0.05f, 0.40f, fabsf(sun_vy - 0.12f));
+
+    if (has_pos) {
+        // Eldin volcanic exclusion: covers Goron City (+1664, -2486), Death Mountain,
+        // Eldin caves, and Eldin Depths lava pits (everything below Y = 550).
+        if (wy < 550.0f) {
+            float eldin_w = rfog_rect_w(wx, wz, 1150.0f, 3350.0f, -3450.0f, -1250.0f, 350.0f);
+            eldin_allow = 1.0f - eldin_w;
+        }
+
+        if (wy < -120.0f) {
+            // The Depths (outside Eldin lava, which eldin_allow zeroes out)
+            den = 1.25f; h = 3.8f; cave = 1.05f; refill = 0.11f;
+            wind_x = 0.18f; wind_z = 0.12f;
+            tr = 0.62f; tg = 0.68f; tb = 1.05f;
+        } else if (wy > 550.0f) {
+            // Sky Islands: crisp open sky, subtle night/dawn whisper; enclosure cube overrides inside caves!
+            den = 0.08f + 0.14f * night_f + 0.08f * golden_f;
+            h = 1.9f; cave = 0.88f; refill = 0.11f;
+            wind_x = 0.70f; wind_z = 0.25f;
+            tr = 0.86f; tg = 0.90f; tb = 1.00f;
+        } else {
+            // Default surface driven by time-of-day
+            den = 0.20f + 0.55f * golden_f + 0.65f * night_f;
+            if (den > 0.95f) den = 0.95f;
+            h = 2.6f; cave = 1.00f; refill = 0.18f;
+            tr = 0.94f - 0.16f * night_f;
+            tg = 0.90f - 0.06f * night_f;
+            tb = 0.82f + 0.20f * night_f;
+
+            // Korok Forest / Lost Woods (+487, -2131): signature dense mist
+            float korok_w = rfog_rect_w(wx, wz, -200.0f, 1050.0f, -2750.0f, -1550.0f, 250.0f);
+            if (korok_w > 0.0f) {
+                den += (1.45f - den) * korok_w;
+                h += (3.6f - h) * korok_w;
+                refill += (0.11f - refill) * korok_w;
+                wind_x += (0.18f - wind_x) * korok_w;
+                wind_z += (0.10f - wind_z) * korok_w;
+                tr += (0.76f - tr) * korok_w;
+                tg += (0.96f - tg) * korok_w;
+                tb += (0.86f - tb) * korok_w;
+            }
+
+            // Faron Rainforest & Swamps
+            float faron_w = rfog_rect_w(wx, wz, 200.0f, 3400.0f, 2100.0f, 3800.0f, 300.0f);
+            if (faron_w > 0.0f) {
+                den += (1.25f - den) * faron_w;
+                h += (3.2f - h) * faron_w;
+                tr += (0.86f - tr) * faron_w;
+                tg += (0.96f - tg) * faron_w;
+                tb += (0.82f - tb) * faron_w;
+            }
+
+            // Lanayru Wetlands & Great Spring (Zora +3294, -453)
+            float lanayru_w = rfog_rect_w(wx, wz, 900.0f, 3600.0f, -1000.0f, 600.0f, 300.0f);
+            if (lanayru_w > 0.0f) {
+                den += (1.20f - den) * lanayru_w;
+                h += (2.8f - h) * lanayru_w;
+                tr += (0.80f - tr) * lanayru_w;
+                tg += (0.92f - tg) * lanayru_w;
+                tb += (1.00f - tb) * lanayru_w;
+            }
+
+            // Hebra / Tabantha Snow (Rito -3603, -1806): low cold spindrift
+            float hebra_w = rfog_rect_w(wx, wz, -4800.0f, -1700.0f, -3800.0f, -1100.0f, 300.0f);
+            if (hebra_w > 0.0f) {
+                den += (0.75f - den) * hebra_w;
+                h += (2.0f - h) * hebra_w;
+                refill += (0.35f - refill) * hebra_w;
+                wind_x += (1.15f - wind_x) * hebra_w;
+                wind_z += (0.45f - wind_z) * hebra_w;
+                tr += (0.88f - tr) * hebra_w;
+                tg += (0.94f - tg) * hebra_w;
+                tb += (1.05f - tb) * hebra_w;
+            }
+
+            // Gerudo Desert (-3869, +2948): dry by day, trace chill at deep night
+            float gerudo_w = rfog_rect_w(wx, wz, -4800.0f, -1750.0f, 1550.0f, 3800.0f, 350.0f);
+            if (gerudo_w > 0.0f && wy <= 450.0f) {
+                float g_den = 0.10f * night_f;
+                den += (g_den - den) * gerudo_w;
+                cave *= (1.0f - 0.70f * gerudo_w);
+                tr += (0.98f - tr) * gerudo_w;
+                tg += (0.88f - tg) * gerudo_w;
+                tb += (0.72f - tb) * gerudo_w;
+            }
+        }
+    }
+
+    if (!O.rfog_env_init) {
+        O.rfog_env_den = den;
+        O.rfog_env_h = h;
+        O.rfog_env_cave = cave;
+        O.rfog_env_eldin = eldin_allow;
+        O.rfog_env_refill = refill;
+        O.rfog_env_wind[0] = wind_x;
+        O.rfog_env_wind[1] = wind_z;
+        O.rfog_env_tint[0] = tr;
+        O.rfog_env_tint[1] = tg;
+        O.rfog_env_tint[2] = tb;
+        O.rfog_env_init = 1;
+    } else {
+        const float k = 0.03f;
+        O.rfog_env_den += (den - O.rfog_env_den) * k;
+        O.rfog_env_h += (h - O.rfog_env_h) * k;
+        O.rfog_env_cave += (cave - O.rfog_env_cave) * k;
+        O.rfog_env_eldin += (eldin_allow - O.rfog_env_eldin) * k;
+        O.rfog_env_refill += (refill - O.rfog_env_refill) * k;
+        O.rfog_env_wind[0] += (wind_x - O.rfog_env_wind[0]) * k;
+        O.rfog_env_wind[1] += (wind_z - O.rfog_env_wind[1]) * k;
+        O.rfog_env_tint[0] += (tr - O.rfog_env_tint[0]) * k;
+        O.rfog_env_tint[1] += (tg - O.rfog_env_tint[1]) * k;
+        O.rfog_env_tint[2] += (tb - O.rfog_env_tint[2]) * k;
+    }
+}
+
 void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
     load_cfg_once();
     O.stats.hook_active = 1;
@@ -1476,8 +1656,8 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
 
     uint32_t ao_w = (tier == 0) ? (j->scene.width + 1) / 2 : j->scene.width;
     uint32_t ao_h = (tier == 0) ? (j->scene.height + 1) / 2 : j->scene.height;
-    uint32_t vol_w = (j->scene.width + 3) / 4;
-    uint32_t vol_h = (j->scene.height + 3) / 4;
+    uint32_t vol_w = (tier == 0) ? (j->scene.width + 3) / 4 : (j->scene.width + 1) / 2;
+    uint32_t vol_h = (tier == 0) ? (j->scene.height + 3) / 4 : (j->scene.height + 1) / 2;
     uint32_t ssr_w = (j->scene.width + 1) / 2;
     uint32_t ssr_h = (j->scene.height + 1) / 2;
     if (!ensure_target(c, &O.ao_t, ao_w, ao_h, "AO/SSIL") ||
@@ -1927,24 +2107,225 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
         vkCmdDispatch(cb, (ao_w + 15) / 16, (ao_h + 15) / 16, 1);
     }
 
-    // --- Pass 1B: Quarter-Res Volumetric Fog & Sun-Shafts (CONCURRENT with Pass 1A, zero barrier between!) ---
+    // --- Pass 1B: 2D Reactive Fluid Mist Sim + Quarter-Res Volumetric Fog & Sun-Shafts ---
     VkDescriptorImageInfo di_vol_w = {VK_NULL_HANDLE, O.vol_t.view, VK_IMAGE_LAYOUT_GENERAL};
-    if (eff_fog > 0 || cfg.debug_view == 5) {
-        float pc_vol[16] = {
+    int in_world = (frame_step_world_us() > 0);
+    float anchor[3] = {0.0f, 0.0f, 0.0f};
+    int got_player = in_world ? frame_step_player_pos(anchor) : 0;
+    if (got_player) {
+        O.rfog_miss_frames = 0;
+    } else if (in_world && O.rfog_has_prev_pos && O.rfog_miss_frames < 30) {
+        memcpy(anchor, O.rfog_prev_pos, sizeof anchor);
+        got_player = 1;
+        O.rfog_miss_frames++;
+    }
+    int want_rfog = ((eff_fog > 0 && cfg.rfog_on && got_player) || cfg.debug_view == 18) &&
+                    O.pipe_rfog_adv && O.pipe_rfog_div && O.pipe_rfog_jac && O.pipe_rfog_proj;
+    if (!in_world || (!got_player && cfg.debug_view != 18)) {
+        O.rfog_init = 0;
+        O.rfog_has_prev_pos = 0;
+        O.rfog_env_init = 0;
+        O.rfog_miss_frames = 0;
+    }
+    if (want_rfog) {
+        if (!ensure_target(c, &O.rfog_state_t[0], OVH_RFOG_RES, OVH_RFOG_RES, "RFogState0") ||
+            !ensure_target(c, &O.rfog_state_t[1], OVH_RFOG_RES, OVH_RFOG_RES, "RFogState1") ||
+            !ensure_target(c, &O.rfog_mid_t, OVH_RFOG_RES, OVH_RFOG_RES, "RFogMid") ||
+            !ensure_target_fmt(c, &O.rfog_div_t, OVH_RFOG_RES, OVH_RFOG_RES, VK_FORMAT_R16_SFLOAT, "RFogDiv") ||
+            !ensure_target_fmt(c, &O.rfog_press_t[0], OVH_RFOG_RES, OVH_RFOG_RES, VK_FORMAT_R16_SFLOAT, "RFogPress0") ||
+            !ensure_target_fmt(c, &O.rfog_press_t[1], OVH_RFOG_RES, OVH_RFOG_RES, VK_FORMAT_R16_SFLOAT, "RFogPress1") ||
+            !ensure_target_fmt(c, &O.rfog_encl_t, 1, 1, VK_FORMAT_R16_SFLOAT, "RFogEncl")) {
+            want_rfog = 0;
+        }
+    }
+    VkImageView encl_up_v = VK_NULL_HANDLE;
+    if (want_rfog && j->encl.use_seq) {
+        vk_texture_lock();
+        const VkTexImage *cube = vk_texture_resolve_locked(j->encl);
+        if (cube) encl_up_v = vk_exec_target_view(cube, VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 1, 0);
+        vk_texture_unlock();
+    }
+    VkImageView rfog_view = di_depth_n.imageView;
+    VkImageView encl_smooth_view = di_depth_n.imageView;
+    int rfog_has_encl = 0;
+    float rfog_origin_x = 0.0f, rfog_origin_z = 0.0f;
+    if (want_rfog) {
+        init_layout_if_needed(cb, &O.rfog_state_t[0]);
+        init_layout_if_needed(cb, &O.rfog_state_t[1]);
+        init_layout_if_needed(cb, &O.rfog_mid_t);
+        init_layout_if_needed(cb, &O.rfog_div_t);
+        init_layout_if_needed(cb, &O.rfog_press_t[0]);
+        init_layout_if_needed(cb, &O.rfog_press_t[1]);
+        init_layout_if_needed(cb, &O.rfog_encl_t);
+
+        uint64_t now_ns = plat_now_ns();
+        float dt = O.rfog_last_ns ? (float)(now_ns - O.rfog_last_ns) * 1e-9f : (1.0f / 60.0f);
+        O.rfog_last_ns = now_ns;
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.05f) dt = 0.05f;
+        O.rfog_sim_time += dt;
+
+        compute_rfog_env(anchor[0], anchor[1], anchor[2], u->sun_dir[3], got_player);
+
+        const float texel_m = OVH_RFOG_BOX / (float)OVH_RFOG_RES;
+        int gx = (int)floorf(anchor[0] / texel_m);
+        int gz = (int)floorf(anchor[2] / texel_m);
+        rfog_origin_x = (float)gx * texel_m;
+        rfog_origin_z = (float)gz * texel_m;
+
+        int scroll_x = 0, scroll_z = 0;
+        int reset_sim = !O.rfog_init;
+        float vel[3] = {0.0f, 0.0f, 0.0f};
+        if (!O.rfog_has_prev_pos || !got_player) {
+            O.rfog_smooth_ground_y = anchor[1];
+            reset_sim = 1;
+            if (got_player) {
+                memcpy(O.rfog_prev_pos, anchor, sizeof anchor);
+                O.rfog_has_prev_pos = 1;
+            }
+        } else {
+            float dx = anchor[0] - O.rfog_prev_pos[0];
+            float dy = anchor[1] - O.rfog_prev_pos[1];
+            float dz = anchor[2] - O.rfog_prev_pos[2];
+            scroll_x = gx - O.rfog_prev_gx;
+            scroll_z = gz - O.rfog_prev_gz;
+            if (dx * dx + dy * dy + dz * dz > 25.0f * 25.0f || abs(scroll_x) >= 64 || abs(scroll_z) >= 64) {
+                O.rfog_smooth_ground_y = anchor[1];
+                scroll_x = scroll_z = 0;
+                reset_sim = 1;
+            } else {
+                vel[0] = dx / dt;
+                vel[1] = dy / dt;
+                vel[2] = dz / dt;
+                O.rfog_smooth_ground_y += (anchor[1] - O.rfog_smooth_ground_y) * (1.0f - expf(-dt / 0.7f));
+            }
+            memcpy(O.rfog_prev_pos, anchor, sizeof anchor);
+        }
+        O.rfog_prev_gx = gx;
+        O.rfog_prev_gz = gz;
+        O.rfog_init = 1;
+
+        float link_uv_x = 0.5f + (anchor[0] - rfog_origin_x) / OVH_RFOG_BOX;
+        float link_uv_z = 0.5f + (anchor[2] - rfog_origin_z) / OVH_RFOG_BOX;
+
+        int prev_rf = O.rfog_hist_idx & 1;
+        int cur_rf = prev_rf ^ 1;
+        O.rfog_hist_idx = cur_rf;
+
+        VkMemoryBarrier2 mb_rf = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        };
+        VkDependencyInfo dep_rf = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb_rf};
+        uint32_t rg = (OVH_RFOG_RES + 7u) / 8u;
+
+        // Pre-barrier closes any prior-frame SAMPLED_READ -> WRITE WAR hazard on rfog_state/rfog_encl.
+        vkCmdPipelineBarrier2(cb, &dep_rf);
+
+        // 1) Advect + scroll + refill + Link splat + 1.8 s smoothed enclosure cover
+        float pc_adv[16] = {
+            (float)scroll_x, (float)scroll_z, dt, reset_sim ? 1.0f : 0.0f,
+            link_uv_x, link_uv_z, vel[0], vel[2],
+            vel[1], O.rfog_env_refill, O.rfog_env_wind[0], O.rfog_env_wind[1],
+            OVH_RFOG_BOX, 1.0f / (float)OVH_RFOG_RES, 2.35f, encl_up_v ? 1.0f : 0.0f,
+        };
+        VkDescriptorImageInfo di_rf_prev = {O.samp_linear, O.rfog_state_t[prev_rf].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_mid_w = {VK_NULL_HANDLE, O.rfog_mid_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_encl_r = {O.samp_linear, encl_up_v ? encl_up_v : depth_v, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_encl_rw = {VK_NULL_HANDLE, O.rfog_encl_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w_adv[4] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_prev},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_rf_mid_w},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_encl_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_rf_encl_rw},
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_rfog_adv);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_rfog_adv, 0, 4, w_adv);
+        vkCmdPushConstants(cb, O.lay_rfog_adv, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_adv, pc_adv);
+        vkCmdDispatch(cb, rg, rg, 1);
+        vkCmdPipelineBarrier2(cb, &dep_rf);
+
+        // 2) Divergence + pressure clear
+        VkDescriptorImageInfo di_rf_mid_r = {O.samp_nearest, O.rfog_mid_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_div_w = {VK_NULL_HANDLE, O.rfog_div_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_p0_w = {VK_NULL_HANDLE, O.rfog_press_t[0].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w_div[3] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_mid_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_rf_div_w},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_rf_p0_w},
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_rfog_div);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_rfog_div, 0, 3, w_div);
+        vkCmdDispatch(cb, rg, rg, 1);
+        vkCmdPipelineBarrier2(cb, &dep_rf);
+
+        // 3) 4x Jacobi pressure iterations
+        VkDescriptorImageInfo di_rf_div_r = {O.samp_nearest, O.rfog_div_t.view, VK_IMAGE_LAYOUT_GENERAL};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_rfog_jac);
+        int p_cur = 0;
+        for (int it = 0; it < 4; it++) {
+            int p_nxt = p_cur ^ 1;
+            VkDescriptorImageInfo di_pi = {O.samp_nearest, O.rfog_press_t[p_cur].view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo di_po = {VK_NULL_HANDLE, O.rfog_press_t[p_nxt].view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w_jac[3] = {
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_pi},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_div_r},
+                {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_po},
+            };
+            rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_rfog_jac, 0, 3, w_jac);
+            vkCmdDispatch(cb, rg, rg, 1);
+            vkCmdPipelineBarrier2(cb, &dep_rf);
+            p_cur = p_nxt;
+        }
+
+        // 4) Gradient subtract + vorticity confinement
+        float pc_proj[4] = {dt, 0.42f, 1.0f / (float)OVH_RFOG_RES, 16.0f};
+        VkDescriptorImageInfo di_rf_pfinal = {O.samp_nearest, O.rfog_press_t[p_cur].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_rf_out_w = {VK_NULL_HANDLE, O.rfog_state_t[cur_rf].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w_proj[3] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_mid_r},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rf_pfinal},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_rf_out_w},
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_rfog_proj);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_rfog_proj, 0, 3, w_proj);
+        vkCmdPushConstants(cb, O.lay_rfog_proj, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_proj, pc_proj);
+        vkCmdDispatch(cb, rg, rg, 1);
+        vkCmdPipelineBarrier2(cb, &dep_rf);
+
+        rfog_view = O.rfog_state_t[cur_rf].view;
+        encl_smooth_view = O.rfog_encl_t.view;
+        rfog_has_encl = 1;
+    }
+
+    if (eff_fog > 0 || cfg.debug_view == 5 || cfg.debug_view == 18) {
+        VkDescriptorImageInfo di_rfog = {O.samp_linear, rfog_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo di_encl = {O.samp_nearest, encl_smooth_view, VK_IMAGE_LAYOUT_GENERAL};
+        float pc_vol[32] = {
             j->pc[0], j->pc[1], j->pc[2], (float)eff_fog * 0.01f,
             j->pc[4], j->pc[5], j->pc[6], (sun_v || vis_active) ? 1.0f : 0.0f,
             (float)vol_w, (float)vol_h, 1.0f / (float)vol_w, 1.0f / (float)vol_h,
-            phase, vis_active ? 1.0f : 0.0f, 0, 0,
+            phase, vis_active ? 1.0f : 0.0f, O.rfog_sim_time, rfog_has_encl ? 1.0f : 0.0f,
+            rfog_origin_x, rfog_origin_z, 1.0f / OVH_RFOG_BOX, O.rfog_smooth_ground_y,
+            O.rfog_env_den, O.rfog_env_h, O.rfog_env_cave, O.rfog_env_eldin,
+            O.rfog_env_tint[0], O.rfog_env_tint[1], O.rfog_env_tint[2], (want_rfog && cfg.rfog_on && got_player) ? 1.0f : 0.0f,
+            O.rfog_env_wind[0], O.rfog_env_wind[1], (cfg.debug_view == 18) ? 1.0f : 0.0f, in_world ? 1.0f : 0.0f,
         };
-        VkWriteDescriptorSet w_vol[5] = {
+        VkWriteDescriptorSet w_vol[7] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_depth_n},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_sun},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_vol_w},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_gi},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi_ubo},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_rfog},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_encl},
         };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.pipe_vol);
-        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vol, 0, 5, w_vol);
+        rec_push(O.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, O.lay_vol, 0, 7, w_vol);
         vkCmdPushConstants(cb, O.lay_vol, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc_vol, pc_vol);
         vkCmdDispatch(cb, (vol_w + 7) / 8, (vol_h + 7) / 8, 1);
     }
@@ -2797,6 +3178,13 @@ void vk_overhaul_release(void) {
     destroy_target(c->device, &O.ao_hist_t[0]);
     destroy_target(c->device, &O.ao_hist_t[1]);
     destroy_target(c->device, &O.vol_t);
+    destroy_target(c->device, &O.rfog_state_t[0]);
+    destroy_target(c->device, &O.rfog_state_t[1]);
+    destroy_target(c->device, &O.rfog_mid_t);
+    destroy_target(c->device, &O.rfog_div_t);
+    destroy_target(c->device, &O.rfog_press_t[0]);
+    destroy_target(c->device, &O.rfog_press_t[1]);
+    destroy_target(c->device, &O.rfog_encl_t);
     destroy_target(c->device, &O.ssr_raw_t);
     destroy_target(c->device, &O.ssr_hist_t[0]);
     destroy_target(c->device, &O.ssr_hist_t[1]);
@@ -2843,6 +3231,10 @@ void vk_overhaul_release(void) {
     if (O.pipe_env_upd) vkDestroyPipeline(c->device, O.pipe_env_upd, NULL);
     if (O.pipe_env_pre) vkDestroyPipeline(c->device, O.pipe_env_pre, NULL);
     if (O.pipe_bloom) vkDestroyPipeline(c->device, O.pipe_bloom, NULL);
+    if (O.pipe_rfog_adv) vkDestroyPipeline(c->device, O.pipe_rfog_adv, NULL);
+    if (O.pipe_rfog_div) vkDestroyPipeline(c->device, O.pipe_rfog_div, NULL);
+    if (O.pipe_rfog_jac) vkDestroyPipeline(c->device, O.pipe_rfog_jac, NULL);
+    if (O.pipe_rfog_proj) vkDestroyPipeline(c->device, O.pipe_rfog_proj, NULL);
     if (O.lay_ao) vkDestroyPipelineLayout(c->device, O.lay_ao, NULL);
     if (O.lay_vol) vkDestroyPipelineLayout(c->device, O.lay_vol, NULL);
     if (O.lay_comp) vkDestroyPipelineLayout(c->device, O.lay_comp, NULL);
@@ -2862,6 +3254,10 @@ void vk_overhaul_release(void) {
     if (O.lay_env_upd) vkDestroyPipelineLayout(c->device, O.lay_env_upd, NULL);
     if (O.lay_env_pre) vkDestroyPipelineLayout(c->device, O.lay_env_pre, NULL);
     if (O.lay_bloom) vkDestroyPipelineLayout(c->device, O.lay_bloom, NULL);
+    if (O.lay_rfog_adv) vkDestroyPipelineLayout(c->device, O.lay_rfog_adv, NULL);
+    if (O.lay_rfog_div) vkDestroyPipelineLayout(c->device, O.lay_rfog_div, NULL);
+    if (O.lay_rfog_jac) vkDestroyPipelineLayout(c->device, O.lay_rfog_jac, NULL);
+    if (O.lay_rfog_proj) vkDestroyPipelineLayout(c->device, O.lay_rfog_proj, NULL);
     if (O.dsl_ao) vkDestroyDescriptorSetLayout(c->device, O.dsl_ao, NULL);
     if (O.dsl_vol) vkDestroyDescriptorSetLayout(c->device, O.dsl_vol, NULL);
     if (O.dsl_comp) vkDestroyDescriptorSetLayout(c->device, O.dsl_comp, NULL);
@@ -2881,6 +3277,10 @@ void vk_overhaul_release(void) {
     if (O.dsl_env_upd) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_upd, NULL);
     if (O.dsl_env_pre) vkDestroyDescriptorSetLayout(c->device, O.dsl_env_pre, NULL);
     if (O.dsl_bloom) vkDestroyDescriptorSetLayout(c->device, O.dsl_bloom, NULL);
+    if (O.dsl_rfog_adv) vkDestroyDescriptorSetLayout(c->device, O.dsl_rfog_adv, NULL);
+    if (O.dsl_rfog_div) vkDestroyDescriptorSetLayout(c->device, O.dsl_rfog_div, NULL);
+    if (O.dsl_rfog_jac) vkDestroyDescriptorSetLayout(c->device, O.dsl_rfog_jac, NULL);
+    if (O.dsl_rfog_proj) vkDestroyDescriptorSetLayout(c->device, O.dsl_rfog_proj, NULL);
     if (O.samp_nearest) vkDestroySampler(c->device, O.samp_nearest, NULL);
     if (O.samp_linear) vkDestroySampler(c->device, O.samp_linear, NULL);
     if (O.samp_trilinear) vkDestroySampler(c->device, O.samp_trilinear, NULL);
@@ -2890,8 +3290,10 @@ void vk_overhaul_release(void) {
     O.qpool2 = VK_NULL_HANDLE;
     O.qring = VK_NULL_HANDLE;
     O.q2_w_primed = O.q2_v_primed = O.q2_l_primed = 0;
-    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = O.pipe_cpyr = O.pipe_env_upd = O.pipe_env_pre = O.pipe_bloom = VK_NULL_HANDLE;
-    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = O.lay_cpyr = O.lay_env_upd = O.lay_env_pre = O.lay_bloom = VK_NULL_HANDLE;
-    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = O.dsl_cpyr = O.dsl_env_upd = O.dsl_env_pre = O.dsl_bloom = VK_NULL_HANDLE;
+    O.rfog_init = O.rfog_has_prev_pos = O.rfog_miss_frames = O.rfog_env_init = O.rfog_hist_idx = 0;
+    O.rfog_last_ns = 0;
+    O.pipe_ao = O.pipe_vol = O.pipe_comp = O.pipe_gi = O.pipe_ssr = O.pipe_ssr_res = O.pipe_hiz = O.pipe_water_ssr = O.pipe_water_res = O.pipe_water_apply = O.pipe_dof = O.pipe_vfx_gi = O.pipe_vfx_apply = O.pipe_lexp = O.pipe_vis = O.pipe_cpyr = O.pipe_env_upd = O.pipe_env_pre = O.pipe_bloom = O.pipe_rfog_adv = O.pipe_rfog_div = O.pipe_rfog_jac = O.pipe_rfog_proj = VK_NULL_HANDLE;
+    O.lay_ao = O.lay_vol = O.lay_comp = O.lay_gi = O.lay_ssr = O.lay_ssr_res = O.lay_hiz = O.lay_water_ssr = O.lay_water_res = O.lay_water_apply = O.lay_dof = O.lay_vfx_gi = O.lay_vfx_apply = O.lay_lexp = O.lay_vis = O.lay_cpyr = O.lay_env_upd = O.lay_env_pre = O.lay_bloom = O.lay_rfog_adv = O.lay_rfog_div = O.lay_rfog_jac = O.lay_rfog_proj = VK_NULL_HANDLE;
+    O.dsl_ao = O.dsl_vol = O.dsl_comp = O.dsl_gi = O.dsl_ssr = O.dsl_ssr_res = O.dsl_hiz = O.dsl_water_ssr = O.dsl_water_res = O.dsl_water_apply = O.dsl_dof = O.dsl_vfx_gi = O.dsl_vfx_apply = O.dsl_lexp = O.dsl_vis = O.dsl_cpyr = O.dsl_env_upd = O.dsl_env_pre = O.dsl_bloom = O.dsl_rfog_adv = O.dsl_rfog_div = O.dsl_rfog_jac = O.dsl_rfog_proj = VK_NULL_HANDLE;
     O.samp_nearest = O.samp_linear = O.samp_trilinear = VK_NULL_HANDLE;
 }
