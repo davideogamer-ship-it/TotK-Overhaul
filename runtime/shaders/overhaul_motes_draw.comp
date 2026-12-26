@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
+// Clean-room MIT Fluid-Advected Dust, Pollen, Snow & Eldin Ember Motes - Tiled Native-Res Soft Draw
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint TILE_SIZE    = 32u;
+const uint MAX_PER_TILE = 16u;
+
+struct MoteScreen {
+    vec4 xy_r_z;   // x: screen_x (px), y: screen_y (px), z: radius (px), w: view_z (m; 0 = culled)
+    vec4 rgba;     // rgb: linear HDR color, a: peak opacity (0..1)
+};
+
+layout(binding = 0) uniform sampler2D lin_depth;
+layout(binding = 1, r11f_g11f_b10f) uniform image2D scene;
+layout(binding = 2, std430) readonly buffer MotesScreenBuf { MoteScreen screen_motes[]; };
+layout(binding = 3, std430) readonly buffer TileCounts { uint tile_counts[]; };
+layout(binding = 4, std430) readonly buffer TileIndices { uint tile_indices[]; };
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: scene_w, y: scene_h, z: tiles_x, w: tiles_y
+    vec4 p1; // x: znear, y: zfar, zw: reserved
+} pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.p0.x) || px.y >= int(pc.p0.y)) return;
+
+    int tiles_x = int(pc.p0.z);
+    uint tid = uint((px.y / int(TILE_SIZE)) * tiles_x + (px.x / int(TILE_SIZE)));
+    uint cnt = min(tile_counts[tid], MAX_PER_TILE);
+    if (cnt == 0u) return;
+
+    float d0 = texelFetch(lin_depth, px, 0).x;
+    if (isnan(d0) || isinf(d0)) d0 = 1.0;
+    bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
+    float z_scene = is_sky ? 140.0 : clamp(pc.p1.x + d0 * (pc.p1.y - pc.p1.x), 0.05, 140.0);
+
+    vec2 p = vec2(px) + 0.5;
+    vec3 add_rgb = vec3(0.0);
+    uint base = tid * MAX_PER_TILE;
+
+    for (uint i = 0u; i < cnt; i++) {
+        uint mid = tile_indices[base + i];
+        MoteScreen m = screen_motes[mid];
+        float r = m.xy_r_z.z;
+        float mz = m.xy_r_z.w;
+        if (mz <= 0.0 || r <= 0.0) continue;
+
+        vec2 dp = p - m.xy_r_z.xy;
+        float d2 = dot(dp, dp) / (r * r);
+        if (d2 >= 1.0) continue;
+
+        float depth_fade = is_sky ? 1.0 : smoothstep(-0.08, 0.35, z_scene - mz);
+        if (depth_fade <= 0.001) continue;
+
+        float shape = exp(-d2 * 2.8) * (1.0 - d2);
+        add_rgb += ovh_sanitize_rgb(m.rgba.rgb) * (m.rgba.a * shape * depth_fade);
+    }
+
+    add_rgb = min(ovh_sanitize_rgb(add_rgb), vec3(3.0));
+    if (dot(add_rgb, vec3(1.0)) > 1e-4) {
+        vec4 cur = imageLoad(scene, px);
+        imageStore(scene, px, vec4(ovh_sanitize_rgb(cur.rgb) + add_rgb, cur.a));
+    }
+}

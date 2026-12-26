@@ -1,0 +1,266 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "overhaul_common.glsl"
+// Clean-room MIT Fluid-Advected Dust, Pollen, Snow & Eldin Volcanic Ember Motes - Update + Tile Binning
+// Reuses the 256x256 2D reactive fog velocity/curl field and samples sun_vis + GI emissives.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint MOTE_COUNT    = 1024u;
+const uint TILE_SIZE     = 32u;
+const uint MAX_PER_TILE  = 16u;
+
+struct Mote {
+    vec4 pos_life; // xyz: world pos (m), w: remaining life (0..1)
+    vec4 vel_seed; // xyz: world vel (m/s), w: packed seed (0..1)
+};
+
+struct MoteScreen {
+    vec4 xy_r_z;   // x: screen_x (px), y: screen_y (px), z: radius (px), w: view_z (m; 0 = culled)
+    vec4 rgba;     // rgb: linear HDR color, a: peak opacity (0..1)
+};
+
+layout(binding = 0, std430) buffer MotesBuf { Mote motes[]; };
+layout(binding = 1, std430) writeonly buffer MotesScreenBuf { MoteScreen screen_motes[]; };
+layout(binding = 2, std430) buffer TileCounts { uint tile_counts[]; };
+layout(binding = 3, std430) writeonly buffer TileIndices { uint tile_indices[]; };
+layout(binding = 4) uniform sampler2D rfog_state;   // 256x256 RGBA16F 2D fluid sim (vel.xy, density.z, wake.w)
+layout(binding = 5) uniform sampler2D lin_depth;    // R32F linear depth
+layout(binding = 6) uniform sampler2D sun_vis;      // Unified vis (.b) or half-res lighting target (.a)
+layout(binding = 7) uniform sampler2D encl_up;      // 1x1 R16F temporally smoothed enclosure cover
+OVERHAUL_GICAM_PREFIX(8)
+    vec4 sun_dir;
+    vec4 env_tint;
+} gi_ubo;
+layout(binding = 9, std430) readonly buffer GiHashGrid {
+    uvec4 cells[];
+} gi;
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: anchor_x, y: anchor_y, z: anchor_z, w: dt (s)
+    vec4 p1; // x: rfog_origin_x, y: rfog_origin_z, z: inv_box_size (1/48), w: reset_sim (>0.5)
+    vec4 p2; // x: scene_w, y: scene_h, z: tiles_x, w: tiles_y
+    vec4 p3; // x: mote_density (0..1), y: mote_strength (0..1), z: buoyancy (m/s), w: eldin_w (0..1)
+    vec4 p4; // xyz: biome base mote RGB, w: sim_time (s)
+    vec4 p5; // x: wind_x, y: wind_z, z: vis_active (0/1), w: has_sun_vis (0/1)
+    vec4 p6; // x: has_encl (0/1), y: night_f (0..1), z: snow_w (0..1), w: reserved
+    vec4 p7; // reserved
+} pc;
+
+float hash_u(uint n) {
+    return float(gi_pcg_hash(n) & 0x00ffffffu) / float(0x01000000u);
+}
+
+vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
+    float cellSize = gi_cell_size(lod);
+    ivec3 c = ivec3(floor(wPos / cellSize));
+    uint checksum;
+    uint baseIdx = gi_hash_cell(c, gi_face_bucket(faceDir), lod, checksum);
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        uvec4 e = gi.cells[baseIdx + slot];
+        if (e.x == checksum) {
+            uint slotFrame = e.w >> 1u;
+            bool is_vfx = ((e.w & 1u) != 0u);
+            uint age = (frame >= slotFrame) ? (frame - slotFrame) : 0u;
+            uint ttl = is_vfx ? GI_VFX_TTL_FRAMES : GI_TTL_FRAMES;
+            if (age <= ttl) {
+                vec2 rg = unpackHalf2x16(e.y);
+                vec2 bw = unpackHalf2x16(e.z);
+                float fade = is_vfx ? gi_vfx_fade(age) : 1.0;
+                return max(vec3(rg.x, rg.y, bw.x), vec3(0.0)) * (bw.y * fade);
+            }
+        }
+    }
+    return vec3(0.0);
+}
+
+Mote spawn_mote(uint idx, vec3 anchor, float t_salt) {
+    uint s = idx * 747796405u + uint(t_salt * 9781.0) * 2654435761u + 1337u;
+    float rx = hash_u(s + 1u) - 0.5;
+    float ry = hash_u(s + 2u) - 0.5;
+    float rz = hash_u(s + 3u) - 0.5;
+    float rl = 0.25 + 0.75 * hash_u(s + 4u);
+    float rs = hash_u(s + 5u);
+
+    Mote m;
+    m.pos_life = vec4(anchor.x + rx * 34.0, anchor.y + 1.8 + ry * 9.0, anchor.z + rz * 34.0, rl);
+    m.vel_seed = vec4(pc.p5.x * 0.4, pc.p3.z, pc.p5.y * 0.4, rs);
+    return m;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= MOTE_COUNT) return;
+
+    vec3 anchor = pc.p0.xyz;
+    float dt = clamp(pc.p0.w, 0.001, 0.05);
+    float t = pc.p4.w;
+    float raw_e = (pc.p6.x > 0.5) ? texelFetch(encl_up, ivec2(0), 0).x : 0.0;
+    float encl_cover = (isnan(raw_e) || isinf(raw_e)) ? 0.0 : clamp(raw_e, 0.0, 1.0);
+    float cave_mote = smoothstep(0.22, 0.78, encl_cover) * 0.52;
+    float eff_den = max(pc.p3.x, cave_mote);
+
+    Mote m = motes[idx];
+    bool bad = any(isnan(m.pos_life)) || any(isinf(m.pos_life)) ||
+               any(isnan(m.vel_seed)) || any(isinf(m.vel_seed));
+    if (pc.p1.w > 0.5 || bad || m.pos_life.w <= 0.0) {
+        m = spawn_mote(idx, anchor, t);
+    }
+
+    // Wrap smoothly around Link inside a 34m x 9m x 34m volume so motes never thin out while exploring.
+    vec3 rel = m.pos_life.xyz - anchor;
+    const float BOX_XZ = 34.0;
+    const float BOX_Y  = 9.0;
+    rel.x = mod(rel.x + BOX_XZ * 0.5, BOX_XZ) - BOX_XZ * 0.5;
+    rel.z = mod(rel.z + BOX_XZ * 0.5, BOX_XZ) - BOX_XZ * 0.5;
+    rel.y = mod(rel.y - 1.8 + BOX_Y * 0.5, BOX_Y) - BOX_Y * 0.5 + 1.8;
+    vec3 pos = anchor + rel;
+
+    // Sample live 2D fluid velocity & wake curl field (swirls motes & Eldin embers around Link!).
+    vec2 fuv = (pos.xz - pc.p1.xy) * pc.p1.z + 0.5;
+    vec2 fluid_v = vec2(0.0);
+    float wake_curl = 0.0;
+    if (all(greaterThan(fuv, vec2(0.0))) && all(lessThan(fuv, vec2(1.0)))) {
+        vec4 rf = textureLod(rfog_state, fuv, 0.0);
+        if (!any(isnan(rf)) && !any(isinf(rf))) {
+            fluid_v = clamp(rf.xy, vec2(-12.0), vec2(12.0));
+            wake_curl = clamp(rf.w, 0.0, 1.0);
+        }
+    }
+
+    float seed = clamp(m.vel_seed.w, 0.0, 1.0);
+    float ph = seed * 62.83185 + t * (0.85 + 0.65 * seed);
+    vec2 flutter = vec2(sin(ph + pos.y * 0.7), cos(ph * 0.87 + pos.x * 0.5)) * (0.28 + 0.35 * pc.p3.w);
+    vec2 target_vxz = fluid_v * 0.85 + pc.p5.xy * 0.65 + flutter;
+    float target_vy = pc.p3.z + sin(ph * 1.13) * 0.14 + wake_curl * 1.45 * (0.4 + 0.6 * seed);
+
+    vec3 vel = mix(m.vel_seed.xyz, vec3(target_vxz.x, target_vy, target_vxz.y), clamp(dt * 3.8, 0.0, 1.0));
+    float spd = length(vel);
+    if (spd > 14.0) vel *= (14.0 / spd);
+    pos += vel * dt;
+
+    float life_rate = mix(0.09, 0.22, pc.p3.w) * (0.75 + 0.5 * seed);
+    m.pos_life = vec4(pos, m.pos_life.w - dt * life_rate);
+    m.vel_seed = vec4(vel, seed);
+    motes[idx] = m;
+
+    // Density gate & strength gate after advancing state so particles stay distributed seamlessly.
+    MoteScreen culled = MoteScreen(vec4(0.0), vec4(0.0));
+    if (float(idx) / float(MOTE_COUNT) > eff_den || pc.p3.y <= 0.001) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    // Open outdoor night-only mode: only keep sparse fireflies, no plain floating dust.
+    bool night_only_outdoor = (encl_cover < 0.25 && pc.p3.x <= 0.08 && pc.p3.w < 0.25 && pc.p6.z < 0.25);
+    if (night_only_outdoor && seed <= 0.55) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    // Project world position into view space -> screen pixel coordinates.
+    vec3 dW = pos - gi_ubo.cam_pos.xyz;
+    float vx = dot(dW, gi_ubo.cam_right.xyz);
+    float vy = dot(dW, gi_ubo.cam_up.xyz);
+    float vz = -dot(dW, gi_ubo.cam_back.xyz);
+    if (vz < 1.0 || vz > 24.0) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    vec2 uv = vec2(0.5 + 0.5 * vx * gi_ubo.proj_info.x / vz,
+                   0.5 - 0.5 * vy * gi_ubo.proj_info.y / vz);
+    if (any(lessThan(uv, vec2(-0.02))) || any(greaterThan(uv, vec2(1.02)))) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    // Early depth cull against scene linear depth.
+    float d0 = textureLod(lin_depth, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).x;
+    if (isnan(d0) || isinf(d0)) d0 = 1.0;
+    bool is_sky = (d0 <= 0.0 || d0 >= 0.995);
+    float z_scene = is_sky ? 140.0 : clamp(gi_ubo.proj_info.w + d0 * (gi_ubo.proj_info.z - gi_ubo.proj_info.w), 0.05, 140.0);
+    if (!is_sky && vz > z_scene + 0.28) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    // Scene-aware HDR lighting: sun_vis + GI emissives + biome style (Eldin embers / snow / pollen / fireflies / dust).
+    vec2 suv = clamp(uv, vec2(0.0), vec2(1.0));
+    float svis = (pc.p5.w > 0.5) ? ((pc.p5.z > 0.5) ? textureLod(sun_vis, suv, 0.0).b : textureLod(sun_vis, suv, 0.0).a) : 1.0;
+    if (isnan(svis) || isinf(svis)) svis = 1.0;
+    svis = clamp(svis, 0.0, 1.0);
+    // Attenuate screen-space sun_vis inside caves so motes do not strobe crossing shadow edges.
+    float eff_svis = svis * (1.0 - encl_cover * 0.85);
+
+    vec3 gi_em = vec3(0.0);
+    if (gi_ubo.meta.y != 0u) {
+        vec3 g0 = gi_emitter_lookup(pos, vec3(0.0, 1.0, 0.0), 1u, gi_ubo.meta.x);
+        vec3 g1 = gi_emitter_lookup(pos + vec3(0.0, 0.45, 0.0), vec3(0.0, 1.0, 0.0), 1u, gi_ubo.meta.x);
+        gi_em = min(ovh_sanitize_rgb((g0 + g1) * 0.5), vec3(0.75));
+    }
+
+    vec3 rgb;
+    float alpha;
+    float eldin_w = pc.p3.w;
+    float snow_w = pc.p6.z;
+    float night_f = pc.p6.y;
+
+    if (eldin_w > 0.35 && seed < 0.72) {
+        // Eldin volcanic rising embers with organic flicker (warm ash specks occupy seed >= 0.72).
+        float flicker = 0.65 + 0.35 * sin(t * (7.0 + 9.0 * seed) + seed * 31.4);
+        rgb = mix(vec3(2.2, 0.52, 0.08), vec3(2.9, 1.05, 0.22), fract(seed * 7.3)) * flicker;
+        alpha = 0.82;
+    } else if (snow_w > 0.35) {
+        // Hebra crisp drifting ice/snow crystals.
+        rgb = vec3(0.95, 1.02, 1.15) * (0.28 + 0.65 * eff_svis) + gi_em * 0.25;
+        alpha = 0.65;
+    } else if (encl_cover < 0.35 && night_f > 0.40 && (night_only_outdoor || seed > 0.86)) {
+        // Subtle warm-green/gold firefly pulse at night outdoors.
+        float pulse = pow(max(sin(t * (1.8 + 1.4 * seed) + seed * 43.2), 0.0), 3.0);
+        rgb = vec3(0.85, 1.35, 0.45) * (0.25 + 1.55 * pulse);
+        alpha = 0.22 + 0.68 * pulse;
+    } else {
+        // Natural mineral cave dust / golden forest pollen lit by sun & torches/Brightblooms.
+        rgb = pc.p4.rgb * (0.65 + 0.75 * eff_svis) + gi_em * 0.28;
+        alpha = mix(0.55, 0.80, max(eff_svis * 0.8, wake_curl * 0.6));
+    }
+
+    float life = clamp(m.pos_life.w, 0.0, 1.0);
+    float str_scale = smoothstep(0.0, 0.05, pc.p3.y) * (0.45 + 0.90 * pc.p3.y);
+    float fade = smoothstep(1.0, 2.2, vz) * smoothstep(24.0, 15.0, vz) *
+                 smoothstep(0.0, 0.15, life) * smoothstep(1.0, 0.85, life) * str_scale;
+    alpha = clamp(alpha * fade, 0.0, 0.95);
+    rgb = min(ovh_sanitize_rgb(rgb), vec3(3.5));
+
+    if (alpha < 0.01) {
+        screen_motes[idx] = culled;
+        return;
+    }
+
+    float size_var = mix(0.75, 1.30, fract(seed * 13.7));
+    float world_r = (eldin_w > 0.35 && seed < 0.72) ? 0.014 : (snow_w > 0.35 ? 0.013 : 0.0115);
+    float max_r_px = (eldin_w > 0.35 || snow_w > 0.35) ? 3.2 : 2.9;
+    float r_px = clamp((world_r * pc.p2.y * gi_ubo.proj_info.y) / vz * size_var, 1.55, max_r_px);
+    float sx = uv.x * pc.p2.x;
+    float sy = uv.y * pc.p2.y;
+
+    screen_motes[idx] = MoteScreen(vec4(sx, sy, r_px, vz), vec4(rgb, alpha));
+
+    // Bin into all overlapping 32x32 screen tiles (capped at MAX_PER_TILE).
+    int tiles_x = int(pc.p2.z);
+    int tiles_y = int(pc.p2.w);
+    int tx0 = clamp(int(floor((sx - r_px) / float(TILE_SIZE))), 0, tiles_x - 1);
+    int tx1 = clamp(int(floor((sx + r_px) / float(TILE_SIZE))), 0, tiles_x - 1);
+    int ty0 = clamp(int(floor((sy - r_px) / float(TILE_SIZE))), 0, tiles_y - 1);
+    int ty1 = clamp(int(floor((sy + r_px) / float(TILE_SIZE))), 0, tiles_y - 1);
+
+    for (int ty = ty0; ty <= ty1; ty++) {
+        for (int tx = tx0; tx <= tx1; tx++) {
+            uint tid = uint(ty * tiles_x + tx);
+            uint slot = atomicAdd(tile_counts[tid], 1u);
+            if (slot < MAX_PER_TILE) {
+                tile_indices[tid * MAX_PER_TILE + slot] = idx;
+            }
+        }
+    }
+}

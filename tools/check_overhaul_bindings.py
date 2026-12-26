@@ -28,7 +28,7 @@ VERBOSE = "--verbose" in sys.argv
 # (temporal histories, masks) legitimately use other formats.
 SCENE_BINDINGS = {
     "composite": 1, "local_exposure": 1, "water_apply": 5, "dof": 1,
-    "vfx_apply": 6,
+    "vfx_apply": 6, "motes_draw": 1,
 }
 
 

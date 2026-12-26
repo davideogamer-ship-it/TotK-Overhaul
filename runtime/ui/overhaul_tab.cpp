@@ -200,6 +200,7 @@ extern "C" void tab_overhaul(float scale) {
         ImGui::EndDisabled();
         ImGui::Unindent(28.0f);
     }
+    if (effect_row("motes", "Fluid-Advected Dust, Pollen & Embers", &cfg.motes_on, &cfg.motes_strength, 0, 100, "%d%%")) changed = true;
     if (effect_row("dof", "Cinematic Bokeh DoF",     &cfg.dof_on, &cfg.dof_strength, 0, 100, "%d%%")) changed = true;
     if (ImGui::SliderInt("Bloom Strength", &cfg.bloom_strength, 0, 200, "%d%% (100%% = vanilla)")) changed = true;
     ImGui::TextDisabled("Scales TotK's HDR bloom live pre-tonemap across MainField, Sky, Shrines, and Depths (0%% = off).");

@@ -94,7 +94,8 @@ void main() {
 
     vec2 uv = (vec2(px) + 0.5) * pc.size.zw;
     // Read single pre-smoothed scalar enclosure cover from rfog_advect's 1x1 R16F buffer.
-    float encl_cover = (pc.opt.w > 0.5) ? clamp(texelFetch(encl_up, ivec2(0), 0).x, 0.0, 1.0) : 0.0;
+    float raw_e = (pc.opt.w > 0.5) ? texelFetch(encl_up, ivec2(0), 0).x : 0.0;
+    float encl_cover = (isnan(raw_e) || isinf(raw_e)) ? 0.0 : clamp(raw_e, 0.0, 1.0);
     float cave_blend = smoothstep(0.18, 0.82, encl_cover);
     float eff_den = mix(pc.rfog_cfg.x, max(pc.rfog_cfg.x, pc.rfog_cfg.z), cave_blend) * pc.rfog_cfg.w;
     // Low ankle-to-knee layer (~1.45 m in caves) so cave walls/ceilings stay razor-sharp.
@@ -152,6 +153,8 @@ void main() {
     // < 2.4 m foreground guard for global shafts/haze so Link & near geometry never wash out
     float fg_guard = smoothstep(2.4, 16.0, z);
     float vis = (pc.light.w > 0.5) ? ((pc.opt.y > 0.5) ? textureLod(sun_vis, uv, 0.0).b : textureLod(sun_vis, uv, 0.0).a) : 1.0;
+    if (isnan(vis) || isinf(vis)) vis = 1.0;
+    vis = clamp(vis, 0.0, 1.0);
 
     vec3 ray_base = view_pos(uv, 1.0);
     vec3 vdir = normalize(ray_base);
@@ -163,7 +166,9 @@ void main() {
     vec3 wEnd = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp_end.x + gi_ubo.cam_up.xyz * sp_end.y + gi_ubo.cam_back.xyz * sp_end.z;
 
     // Non-diagonal per-pixel hash jitter (avoids IGN 52.98 deg diagonal banding in quarter-res fog).
+    // Static hash jitter eliminates frame-to-frame temporal light flicker on cave mist & GI glow.
     float jitter = vhash21(vec2(px) + vec2(pc.opt.x * 3.17, pc.opt.x * 7.53));
+    float jitter_static = vhash21(vec2(px));
     float shaft = 0.0;
     f16vec3 local_vol = f16vec3(0.0hf);
     bool do_gi_vol = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
@@ -204,19 +209,23 @@ void main() {
             shaft += svis * exp(-sample_z * 0.012);
         }
 
-        if (do_gi_vol && ((i & 1) == 0) && sample_z > 1.8 && sample_z < 65.0) {
-            vec3 sp = ray_base * sample_z;
-            vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
-            uint lod = (sample_z < 22.0) ? 1u : 2u;
-            f16vec3 e0 = gi_emitter_lookup(wS, vec3(0.0, 1.0, 0.0), lod, gi_ubo.meta.x);
-            f16vec3 e1 = gi_emitter_lookup(wS, -vdirW, lod, gi_ubo.meta.x);
-            f16vec3 e2 = gi_emitter_lookup(wS, vec3(0.0, -1.0, 0.0), lod, gi_ubo.meta.x);
-            f16vec3 em = max(max(e0, e1), e2);
-            float16_t el = dot(em, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
-            if (el > 1.15hf) {
-                f16vec3 excess = em * ((el - 1.15hf) / max(el, 1e-3hf));
-                float att = (exp(-sample_z * 0.022) / (1.0 + sample_z * 0.04)) * 0.028 * (0.45 + 0.75 * cave_mask);
-                local_vol += excess * float16_t(att);
+        if (do_gi_vol && ((i & 1) == 0)) {
+            float t_gi = (float(i) + jitter_static) / float(STEPS);
+            float gi_z = z * t_gi;
+            if (gi_z > 1.8 && gi_z < 65.0) {
+                vec3 sp = ray_base * gi_z;
+                vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
+                uint lod = (gi_z < 22.0) ? 1u : 2u;
+                f16vec3 e0 = gi_emitter_lookup(wS, vec3(0.0, 1.0, 0.0), lod, gi_ubo.meta.x);
+                f16vec3 e1 = gi_emitter_lookup(wS, -vdirW, lod, gi_ubo.meta.x);
+                f16vec3 e2 = gi_emitter_lookup(wS, vec3(0.0, -1.0, 0.0), lod, gi_ubo.meta.x);
+                f16vec3 em = max(max(e0, e1), e2);
+                float16_t el = dot(em, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
+                if (el > 1.15hf) {
+                    f16vec3 excess = em * ((el - 1.15hf) / max(el, 1e-3hf));
+                    float att = (exp(-gi_z * 0.022) / (1.0 + gi_z * 0.04)) * 0.028 * (0.45 + 0.75 * cave_mask);
+                    local_vol += excess * float16_t(att);
+                }
             }
         }
     }
@@ -237,8 +246,8 @@ void main() {
         const int RF_STEPS = 16;
         for (int i = 0; i < RF_STEPS; i++) {
             if (rfog_trans <= 0.12) break;
-            float t0 = (float(i) + jitter * 0.65) / float(RF_STEPS);
-            float t1 = (float(i) + 1.0 + jitter * 0.65) / float(RF_STEPS);
+            float t0 = (float(i) + jitter_static * 0.65) / float(RF_STEPS);
+            float t1 = (float(i) + 1.0 + jitter_static * 0.65) / float(RF_STEPS);
             t0 = min(t0, 1.0);
             t1 = min(t1, 1.0);
             float z0 = 0.7 + (max_rf_z - 0.7) * (t0 * t0);

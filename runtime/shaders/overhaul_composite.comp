@@ -536,5 +536,5 @@ void main() {
         }
     }
     col += vol_fog;
-    imageStore(scene, px, vec4(max(col, vec3(0.0)), cur.a));
+    imageStore(scene, px, vec4(ovh_sanitize_rgb(col), cur.a));
 }
