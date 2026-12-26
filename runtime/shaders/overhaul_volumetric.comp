@@ -58,11 +58,7 @@ float vnoise2(vec2 p) {
 float mist_wisp(vec3 wp, vec2 flow, float t) {
     vec2 p = wp.xz * 0.22 - flow * t * 0.16 + vec2(wp.y * 0.08, -wp.y * 0.05);
     float n1 = vnoise2(p);
-    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-    vec2 p2 = (rot * p) * 2.13 + vec2(t * 0.09, -t * 0.07);
-    float n2 = vnoise2(p2);
-    float fbm = n1 * 0.65 + n2 * 0.35;
-    return mix(0.62, 1.28, fbm);
+    return mix(0.68, 1.24, n1);
 }
 
 f16vec3 gi_emitter_lookup(vec3 wPos, vec3 faceDir, uint lod, uint frame) {
@@ -162,27 +158,24 @@ void main() {
     float cos_sun = dot(vdir, normalize(pc.light.xyz));
     float phase = 0.65 * min(hg_phase(cos_sun, 0.78), 1.35) + 0.35 * hg_phase(cos_sun, 0.28);
 
-    vec3 sp_end = ray_base * z;
-    vec3 wEnd = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp_end.x + gi_ubo.cam_up.xyz * sp_end.y + gi_ubo.cam_back.xyz * sp_end.z;
-
-    // Non-diagonal per-pixel hash jitter (avoids IGN 52.98 deg diagonal banding in quarter-res fog).
-    // Static hash jitter eliminates frame-to-frame temporal light flicker on cave mist & GI glow.
-    float jitter = vhash21(vec2(px) + vec2(pc.opt.x * 3.17, pc.opt.x * 7.53));
+    // Static isotropic per-pixel hash jitter eliminates frame-to-frame temporal light flicker
+    // while avoiding IGN 52.98 deg diagonal banding in half/quarter-res fog.
     float jitter_static = vhash21(vec2(px));
     float shaft = 0.0;
     f16vec3 local_vol = f16vec3(0.0hf);
     bool do_gi_vol = (gi_ubo.meta.y != 0u && gi_ubo.cam_up.w > 0.001);
     float cave_mask = max(1.0 - clamp(vis, 0.0, 1.0), cave_blend);
+    float sun_fade = smoothstep(0.85, 0.45, cave_blend);
 
     f16vec3 env_rgb = (gi_ubo.env_tint.a > 0.01) ? f16vec3(gi_ubo.env_tint.rgb) : f16vec3(1.0hf, 0.90hf, 0.72hf);
     float env_scale = (gi_ubo.env_tint.a > 0.01) ? gi_ubo.env_tint.a : 1.0;
 
     vec3 sun_dir_v = normalize(pc.light.xyz);
-    const int STEPS = 12;
+    const int STEPS = 8;
     for (int i = 0; i < STEPS; i++) {
-        float t = (float(i) + jitter) / float(STEPS);
+        float t = (float(i) + jitter_static) / float(STEPS);
         float sample_z = z * t;
-        if (pc.light.w > 0.5) {
+        if (pc.light.w > 0.5 && sun_fade > 0.001) {
             float svis;
             if (pc.opt.y > 0.5) {
                 vec3 sp = ray_base * sample_z;
@@ -210,86 +203,98 @@ void main() {
         }
 
         if (do_gi_vol && ((i & 1) == 0)) {
-            float t_gi = (float(i) + jitter_static) / float(STEPS);
-            float gi_z = z * t_gi;
-            if (gi_z > 1.8 && gi_z < 65.0) {
-                vec3 sp = ray_base * gi_z;
+            if (sample_z > 1.8 && sample_z < 65.0) {
+                vec3 sp = ray_base * sample_z;
                 vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
-                uint lod = (gi_z < 22.0) ? 1u : 2u;
+                uint lod = (sample_z < 22.0) ? 1u : 2u;
                 f16vec3 e0 = gi_emitter_lookup(wS, vec3(0.0, 1.0, 0.0), lod, gi_ubo.meta.x);
                 f16vec3 e1 = gi_emitter_lookup(wS, -vdirW, lod, gi_ubo.meta.x);
-                f16vec3 e2 = gi_emitter_lookup(wS, vec3(0.0, -1.0, 0.0), lod, gi_ubo.meta.x);
-                f16vec3 em = max(max(e0, e1), e2);
+                f16vec3 em = max(e0, e1);
                 float16_t el = dot(em, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
                 if (el > 1.15hf) {
                     f16vec3 excess = em * ((el - 1.15hf) / max(el, 1e-3hf));
-                    float att = (exp(-gi_z * 0.022) / (1.0 + gi_z * 0.04)) * 0.028 * (0.45 + 0.75 * cave_mask);
+                    float att = (exp(-sample_z * 0.022) / (1.0 + sample_z * 0.04)) * 0.032 * (0.45 + 0.75 * cave_mask);
                     local_vol += excess * float16_t(att);
                 }
             }
         }
     }
-    shaft /= float(STEPS);
+    shaft = (shaft / float(STEPS)) * sun_fade;
 
-    // --- Dedicated 16-Step Near-Field Quadratic Raymarch for 2D Reactive Ground Mist ---
-    // Concentrates ~60% of samples within 1..12 m so Link's wake reads crisply in 3D with zero banding.
+    // --- Analytic Y-Slab Culled 8-Step Reactive Ground Mist Raymarch ---
+    // Rays missing the low mist slab (cave ceilings, upper walls) skip in 0 iterations.
     vec3 rfog_acc = vec3(0.0);
-    float eff_rfog_den = eff_den * (1.0 + 0.25 * (1.0 - clamp(vis, 0.0, 1.0)));
+    float rfog_vis = vis * (1.0 - cave_blend * 0.85);
+    float eff_rfog_den = eff_den * (1.0 + 0.25 * (1.0 - rfog_vis));
     if (pc.rfog_tint.a > 0.5 && eff_rfog_den > 0.005 && !is_sky && z > 0.7) {
         float max_rf_z = min(z, 26.0);
-        float rfog_trans = 1.0;
-        vec3 cave_mist_rgb = mix(vec3(0.42, 0.50, 0.62), vec3(0.44, 0.42, 0.68), clamp((env_scale - 1.0) * 2.5, 0.0, 1.0));
-        vec3 mist_base_rgb = mix(pc.rfog_tint.rgb, cave_mist_rgb, cave_blend * 0.75);
-        vec2 wind = pc.rfog_extra.xy;
-        float shade_fade = 0.55 + 0.45 * (1.0 - clamp(vis, 0.0, 1.0));
+        float y_lo = pc.rfog_box.w - 1.2;
+        float y_hi = pc.rfog_box.w + eff_h * 2.0;
+        float ray_dir_y = gi_ubo.cam_right.y * ray_base.x + gi_ubo.cam_up.y * ray_base.y + gi_ubo.cam_back.y * ray_base.z;
+        float t_lo = 0.7;
+        float t_hi = max_rf_z;
+        if (abs(ray_dir_y) > 1e-4) {
+            float ta = (y_lo - gi_ubo.cam_pos.y) / ray_dir_y;
+            float tb = (y_hi - gi_ubo.cam_pos.y) / ray_dir_y;
+            t_lo = max(0.7, min(ta, tb));
+            t_hi = min(max_rf_z, max(ta, tb));
+        } else if (gi_ubo.cam_pos.y < y_lo || gi_ubo.cam_pos.y > y_hi) {
+            t_hi = -1.0;
+        }
 
-        const int RF_STEPS = 16;
-        for (int i = 0; i < RF_STEPS; i++) {
-            if (rfog_trans <= 0.12) break;
-            float t0 = (float(i) + jitter_static * 0.65) / float(RF_STEPS);
-            float t1 = (float(i) + 1.0 + jitter_static * 0.65) / float(RF_STEPS);
-            t0 = min(t0, 1.0);
-            t1 = min(t1, 1.0);
-            float z0 = 0.7 + (max_rf_z - 0.7) * (t0 * t0);
-            float z1 = 0.7 + (max_rf_z - 0.7) * (t1 * t1);
-            float dz = z1 - z0;
-            if (dz <= 0.001) continue;
-            float sample_z = 0.5 * (z0 + z1);
+        if (t_hi > t_lo + 0.05) {
+            float rfog_trans = 1.0;
+            vec3 cave_mist_rgb = mix(vec3(0.42, 0.50, 0.62), vec3(0.44, 0.42, 0.68), clamp((env_scale - 1.0) * 2.5, 0.0, 1.0));
+            vec3 mist_base_rgb = mix(pc.rfog_tint.rgb, cave_mist_rgb, cave_blend * 0.75);
+            vec2 wind = pc.rfog_extra.xy;
+            float shade_fade = 0.55 + 0.45 * (1.0 - rfog_vis);
 
-            vec3 sp = ray_base * sample_z;
-            vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
+            const int RF_STEPS = 8;
+            float span = t_hi - t_lo;
+            for (int i = 0; i < RF_STEPS; i++) {
+                if (rfog_trans <= 0.12) break;
+                float u0 = min((float(i) + jitter_static * 0.65) / float(RF_STEPS), 1.0);
+                float u1 = min((float(i) + 1.0 + jitter_static * 0.65) / float(RF_STEPS), 1.0);
+                float z0 = t_lo + span * (u0 * u0);
+                float z1 = t_lo + span * (u1 * u1);
+                float dz = z1 - z0;
+                if (dz <= 0.001) continue;
+                float sample_z = 0.5 * (z0 + z1);
 
-            vec2 fuv = (wS.xz - pc.rfog_box.xy) * pc.rfog_box.z + 0.5;
-            if (any(lessThanEqual(fuv, vec2(0.0))) || any(greaterThanEqual(fuv, vec2(1.0)))) continue;
+                vec3 sp = ray_base * sample_z;
+                vec3 wS = gi_ubo.cam_pos.xyz + gi_ubo.cam_right.xyz * sp.x + gi_ubo.cam_up.xyz * sp.y + gi_ubo.cam_back.xyz * sp.z;
 
-            float edge_x = smoothstep(0.0, 0.125, min(fuv.x, 1.0 - fuv.x));
-            float edge_z = smoothstep(0.0, 0.125, min(fuv.y, 1.0 - fuv.y));
-            float box_fade = edge_x * edge_z;
+                vec2 fuv = (wS.xz - pc.rfog_box.xy) * pc.rfog_box.z + 0.5;
+                if (any(lessThanEqual(fuv, vec2(0.0))) || any(greaterThanEqual(fuv, vec2(1.0)))) continue;
 
-            float h_rel = wS.y - pc.rfog_box.w;
-            float h_norm = max(h_rel, 0.0) / max(eff_h, 0.5);
-            float h_band = exp(-h_norm * h_norm * 2.6) * smoothstep(-1.1, 0.15, h_rel);
-            float surf_hug = exp(-max(wS.y - wEnd.y, 0.0) * 0.55);
-            float band_w = h_band * surf_hug * box_fade;
-            if (band_w <= 0.01) continue;
+                float edge_x = smoothstep(0.0, 0.125, min(fuv.x, 1.0 - fuv.x));
+                float edge_z = smoothstep(0.0, 0.125, min(fuv.y, 1.0 - fuv.y));
+                float box_fade = edge_x * edge_z;
 
-            vec4 rf = textureLod(rfog_state, fuv, 0.0);
-            float fden = clamp(rf.z, 0.0, 1.25);
-            float wisp = mist_wisp(wS, rf.xy * 0.18 + wind, pc.opt.z);
-            float wake_ridge = 1.0 + clamp(rf.w, 0.0, 1.0) * 0.45 * min(fden, 1.0);
-            float local_sigma = eff_rfog_den * fden * band_w * wisp * wake_ridge * shade_fade * 0.062;
-            if (local_sigma <= 0.0005) continue;
+                float h_rel = wS.y - pc.rfog_box.w;
+                float h_norm = max(h_rel, 0.0) / max(eff_h, 0.5);
+                float h_band = exp(-h_norm * h_norm * 2.6) * smoothstep(-1.1, 0.15, h_rel);
+                float band_w = h_band * box_fade;
+                if (band_w <= 0.01) continue;
 
-            float near_fade = smoothstep(0.7, 1.8, sample_z);
-            float dist_fade = smoothstep(26.0, 18.0, sample_z);
-            float alpha = (1.0 - exp(-local_sigma * dz)) * near_fade * dist_fade;
+                vec4 rf = textureLod(rfog_state, fuv, 0.0);
+                float fden = clamp(rf.z, 0.0, 1.25);
+                float wisp = mist_wisp(wS, rf.xy * 0.18 + wind, pc.opt.z);
+                float wake_ridge = 1.0 + clamp(rf.w, 0.0, 1.0) * 0.45 * min(fden, 1.0);
+                float local_sigma = eff_rfog_den * fden * band_w * wisp * wake_ridge * shade_fade * 0.062;
+                if (local_sigma <= 0.0005) continue;
 
-            // Sunlit forward scatter + subtle ambient mist + optional GI emissive glow
-            vec3 sun_lit = vec3(env_rgb) * (vis * (0.26 + 0.48 * min(phase, 1.1)));
-            vec3 amb_lit = mist_base_rgb * (0.10 + 0.045 * cave_blend);
-            vec3 scatter_col = (amb_lit + sun_lit * mist_base_rgb) * (0.85 + 0.45 * min(fden, 1.2));
-            rfog_acc += ovh_sanitize_rgb(scatter_col * (rfog_trans * alpha));
-            rfog_trans *= (1.0 - alpha);
+                float near_fade = smoothstep(0.7, 1.8, sample_z);
+                float dist_fade = smoothstep(26.0, 18.0, sample_z);
+                float alpha = (1.0 - exp(-local_sigma * dz)) * near_fade * dist_fade;
+
+                // Sunlit forward scatter + subtle ambient mist
+                vec3 sun_lit = vec3(env_rgb) * (rfog_vis * (0.26 + 0.48 * min(phase, 1.1)));
+                vec3 amb_lit = mist_base_rgb * (0.10 + 0.045 * cave_blend);
+                vec3 scatter_col = (amb_lit + sun_lit * mist_base_rgb) * (0.85 + 0.45 * min(fden, 1.2));
+                rfog_acc += ovh_sanitize_rgb(scatter_col * (rfog_trans * alpha));
+                rfog_trans *= (1.0 - alpha);
+            }
         }
     }
 

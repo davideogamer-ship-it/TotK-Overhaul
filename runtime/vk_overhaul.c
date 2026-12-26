@@ -50,7 +50,7 @@
 #define OVH_COLOR_MIPS    4u
 #define OVH_ENV_RES       64u
 #define OVH_ENV_MIPS      6u
-#define OVH_RFOG_RES        256u
+#define OVH_RFOG_RES        128u
 #define OVH_RFOG_BOX        48.0f
 #define OVH_MOTE_COUNT      1024u
 #define OVH_MOTE_TILE_SIZE  32u
@@ -2307,7 +2307,7 @@ void vk_overhaul_exec(VkExec *ex, const VkExecJob *j) {
             float dz = anchor[2] - O.rfog_prev_pos[2];
             scroll_x = gx - O.rfog_prev_gx;
             scroll_z = gz - O.rfog_prev_gz;
-            if (dx * dx + dy * dy + dz * dz > 25.0f * 25.0f || abs(scroll_x) >= 64 || abs(scroll_z) >= 64) {
+            if (dx * dx + dy * dy + dz * dz > 25.0f * 25.0f || abs(scroll_x) >= 32 || abs(scroll_z) >= 32) {
                 O.rfog_smooth_ground_y = anchor[1];
                 scroll_x = scroll_z = 0;
                 reset_sim = 1;

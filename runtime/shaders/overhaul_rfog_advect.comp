@@ -45,15 +45,22 @@ void main() {
 
     float dt = clamp(pc.p0.z, 0.001, 0.05);
 
-    // Thread (0,0) smoothly tracks cave enclosure cover (1.8 s time constant) so cave transitions never pop.
+    // Thread (0,0) smoothly tracks cave enclosure cover (2.2 s time constant).
+    // When encl_up expires past its holdover (pc.p3.w < 0.5), hold prev_cover instead of decaying to 0.
     if (px.x == 0 && px.y == 0) {
-        float raw_cover = sample_raw_encl_cover();
-        float cur_cover = raw_cover;
-        if (pc.p0.w <= 0.5) {
-            float prev_cover = clamp(imageLoad(encl_smooth, ivec2(0)).x, 0.0, 1.0);
-            if (isnan(prev_cover) || isinf(prev_cover)) prev_cover = raw_cover;
-            float alpha = 1.0 - exp(-dt / 1.8);
-            cur_cover = mix(prev_cover, raw_cover, alpha);
+        float prev_cover = clamp(imageLoad(encl_smooth, ivec2(0)).x, 0.0, 1.0);
+        if (isnan(prev_cover) || isinf(prev_cover)) prev_cover = 0.0;
+        float cur_cover = prev_cover;
+        if (pc.p3.w > 0.5) {
+            float raw_cover = sample_raw_encl_cover();
+            if (pc.p0.w > 0.5) {
+                cur_cover = raw_cover;
+            } else {
+                float alpha = 1.0 - exp(-dt / 2.2);
+                cur_cover = mix(prev_cover, raw_cover, alpha);
+            }
+        } else if (pc.p0.w > 0.5) {
+            cur_cover = 0.0;
         }
         imageStore(encl_smooth, ivec2(0), vec4(cur_cover, 0.0, 0.0, 0.0));
     }
